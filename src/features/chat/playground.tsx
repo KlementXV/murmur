@@ -126,6 +126,17 @@ A few things worth knowing:
 | thiserror | Libraries | You define it |
 | eyre | Apps with rich reports | Yes |
 
+Here’s how an error travels up:
+
+\`\`\`mermaid
+flowchart LR
+  A[read_config] -->|io::Error| B[load]
+  B -->|"? + .context()"| C[main]
+  C --> D{Ok?}
+  D -->|yes| E[Run the app]
+  D -->|no| F[Print the chain and exit 1]
+\`\`\`
+
 If you tell me what you're building, I can sketch the error type for it.`
 
 const WEEKEND = `Here’s a relaxed plan for **Saturday in Lisbon**:

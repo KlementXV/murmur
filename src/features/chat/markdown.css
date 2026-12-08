@@ -188,6 +188,39 @@
   color: var(--shiki-dark) !important;
 }
 
+/* Diagrams (```mermaid, drawn by Pele in diagram.tsx). Its colours are these
+   variables, so a change of theme recolours a drawing without redrawing it. */
+
+.md-code-actions {
+  display: inline-flex;
+  gap: 2px;
+}
+.md-diagram {
+  --pele-bg: var(--bg-sunken);
+  --pele-fg: var(--ink);
+  --pele-muted: var(--ink-3);
+  --pele-line: var(--ink-2);
+  --pele-surface: var(--bg-elevated);
+  --pele-surface-alt: var(--fill-solid);
+  --pele-border: var(--line-strong);
+  --pele-accent: var(--accent);
+  --pele-error: var(--danger);
+  --pele-font: var(--font-sans);
+  --pele-font-mono: var(--font-mono);
+  --pele-radius: 6px;
+}
+.md-diagram-body {
+  display: block;
+  min-height: 48px;
+  padding: 2px 16px 16px;
+}
+.md-diagram-body > svg {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  margin-inline: auto;
+}
+
 /* Tables */
 
 .md-table {

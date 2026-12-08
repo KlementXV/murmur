@@ -8,6 +8,7 @@ import {
 } from 'streamdown'
 import { Check, Copy } from 'lucide-react'
 import { useCopy } from './use-copy'
+import { Diagram } from './diagram'
 import { isDrawn, lines, type Token } from './code-lines'
 import { HostImage, RemoteImage } from '@/features/media/blocks'
 import { useMediaContext } from '@/features/media/context'
@@ -96,12 +97,20 @@ function CodeBlock({ className, children }: { className?: string; children?: Rea
   )
 }
 
+/** A fenced block: ```mermaid draws as a diagram, anything else is code. */
+function Fence({ className, children }: { className?: string; children?: ReactNode }) {
+  const incomplete = useIsCodeFenceIncomplete()
+  const block = <CodeBlock className={className} children={children} />
+  if (!/(?:^|\s)language-mermaid(?:\s|$)/.test(className ?? '')) return block
+  return <Diagram code={textOf(children).replace(/\n$/, '')} incomplete={incomplete} fallback={block} />
+}
+
 type El = { children?: ReactNode; className?: string; node?: unknown }
 const strip = <P extends El>({ node: _node, className: _className, ...rest }: P) => rest
 
 const components: Components = {
   a: ({ href, children }) => <a {...(href ? linkOut(href) : {})}>{children}</a>,
-  code: (props) => <CodeBlock className={props.className} children={props.children} />,
+  code: (props) => <Fence className={props.className} children={props.children} />,
   inlineCode: ({ children }) => <code className="md-inline">{children}</code>,
   table: (props) => (
     <div className="md-table">
