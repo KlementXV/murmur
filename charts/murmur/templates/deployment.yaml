@@ -1,0 +1,124 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "murmur.fullname" . }}
+  labels:
+    {{- include "murmur.labels" . | nindent 4 }}
+    app.kubernetes.io/component: murmur
+spec:
+  replicas: 1
+  # One pod at a time: /data is a single volume.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "murmur.selectorLabels" (dict "ctx" . "component" "murmur") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "murmur.selectorLabels" (dict "ctx" . "component" "murmur") | nindent 8 }}
+      annotations:
+        {{- if not .Values.existingSecret }}
+        checksum/secret: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
+        {{- end }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      {{- include "murmur.imagePullSecrets" . | nindent 6 }}
+      securityContext:
+        runAsUser: 1000
+        runAsGroup: 1000
+        runAsNonRoot: true
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: murmur
+          image: {{ include "murmur.image" (dict "image" .Values.image "global" .Values.global "default" .Chart.AppVersion) }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          ports:
+            - name: http
+              containerPort: 3000
+          env:
+            - name: MURMUR_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "murmur.secretName" . }}
+                  key: murmur-password
+            {{- if .Values.hermes.enabled }}
+            - name: MURMUR_BUILTIN_HERMES_URL
+              value: http://{{ include "murmur.hermesHost" . }}:9119
+            - name: MURMUR_BUILTIN_HERMES_USERNAME
+              value: {{ .Values.hermesAuth.username | quote }}
+            - name: MURMUR_BUILTIN_HERMES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "murmur.secretName" . }}
+                  key: hermes-password
+            {{- end }}
+            {{- with include "murmur.allowedHosts" . }}
+            - name: MURMUR_ALLOWED_HOSTS
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.allowedOrigins }}
+            - name: MURMUR_ALLOWED_ORIGINS
+              value: {{ join "," . | quote }}
+            {{- end }}
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: tmp
+              mountPath: /tmp
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 2
+            failureThreshold: 30
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 30
+            timeoutSeconds: 3
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 3
+          {{- with .Values.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+      volumes:
+        - name: data
+          {{- if .Values.persistence.enabled }}
+          persistentVolumeClaim:
+            claimName: {{ default (include "murmur.fullname" .) .Values.persistence.existingClaim }}
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+        - name: tmp
+          emptyDir: {}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

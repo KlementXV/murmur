@@ -1,0 +1,23 @@
+{{- range $component, $p := dict "murmur" .Values.persistence "hermes" (.Values.hermes.enabled | ternary .Values.hermes.persistence dict) }}
+{{- if and $p.enabled (not $p.existingClaim) }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ eq $component "murmur" | ternary (include "murmur.fullname" $) (include "murmur.hermesHost" $) }}
+  labels:
+    {{- include "murmur.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: {{ $component }}
+  annotations:
+    # Uninstalling keeps agents, memories and chats.
+    helm.sh/resource-policy: keep
+spec:
+  accessModes: [ReadWriteOnce]
+  {{- with $p.storageClass }}
+  storageClassName: {{ . | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ $p.size }}
+{{- end }}
+{{- end }}

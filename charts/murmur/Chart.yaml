@@ -1,0 +1,10 @@
+apiVersion: v2
+name: murmur
+description: Murmur, the app for Hermes Agent, with its own Hermes.
+type: application
+version: 0.1.0
+appVersion: "0.17"
+home: https://github.com/getumbrel/murmur
+sources:
+  - https://github.com/getumbrel/murmur
+license: MIT

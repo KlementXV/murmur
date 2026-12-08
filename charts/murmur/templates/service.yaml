@@ -1,0 +1,15 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "murmur.fullname" . }}
+  labels:
+    {{- include "murmur.labels" . | nindent 4 }}
+    app.kubernetes.io/component: murmur
+spec:
+  type: {{ .Values.service.type }}
+  selector:
+    {{- include "murmur.selectorLabels" (dict "ctx" . "component" "murmur") | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ .Values.service.port }}
+      targetPort: http

@@ -1,0 +1,89 @@
+# Murmur with its own Hermes, as docker-compose.yml runs it.
+
+global:
+  # Pulls every image from this registry instead of its own (a mirror, say).
+  imageRegistry: ""
+  # Secrets for a private registry, by name: [{name: regcred}]
+  imagePullSecrets: []
+
+nameOverride: ""
+fullnameOverride: ""
+
+image:
+  registry: ghcr.io
+  repository: getumbrel/murmur
+  # Defaults to the chart's appVersion.
+  tag: ""
+  digest: ""
+  pullPolicy: IfNotPresent
+
+# Murmur's own password, the sign-in screen in front of it.
+auth:
+  # Left empty, one is generated on install and kept across upgrades.
+  password: ""
+
+# Hermes's password and session key. Left empty, they are generated once and kept.
+hermesAuth:
+  username: murmur
+  password: ""
+  secret: ""
+
+# Use these keys from a Secret you manage instead of the chart's own:
+# murmur-password, hermes-password, hermes-secret.
+existingSecret: ""
+
+# Extra host names Murmur answers to, besides the ingress hosts (MURMUR_ALLOWED_HOSTS).
+allowedHosts: []
+# Browser origins allowed when a proxy rewrites Host (MURMUR_ALLOWED_ORIGINS).
+allowedOrigins: []
+
+extraEnv: []
+
+service:
+  type: ClusterIP
+  port: 3000
+
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  hosts:
+    - host: murmur.example.com
+      paths:
+        - path: /
+          pathType: Prefix
+  tls: []
+  #  - secretName: murmur-tls
+  #    hosts: [murmur.example.com]
+
+persistence:
+  enabled: true
+  storageClass: ""
+  size: 1Gi
+  existingClaim: ""
+
+resources: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}
+podAnnotations: {}
+
+hermes:
+  # Off, Murmur asks on first run for a Hermes it finds or is given.
+  enabled: true
+  image:
+    registry: ghcr.io
+    repository: getumbrel/hermes-agent-umbrel
+    tag: v0.23.6-1
+    digest: sha256:4e2966ccde0a7d764f753c47c48b7cea543b98e34ddf44a167fafc3e9efda9ee
+    pullPolicy: IfNotPresent
+  extraEnv: []
+  persistence:
+    enabled: true
+    storageClass: ""
+    size: 10Gi
+    existingClaim: ""
+  resources: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}

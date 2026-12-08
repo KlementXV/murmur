@@ -1,0 +1,118 @@
+{{- if .Values.hermes.enabled }}
+{{- $h := .Values.hermes }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "murmur.hermesHost" . }}
+  labels:
+    {{- include "murmur.labels" . | nindent 4 }}
+    app.kubernetes.io/component: hermes
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "murmur.selectorLabels" (dict "ctx" . "component" "hermes") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "murmur.selectorLabels" (dict "ctx" . "component" "hermes") | nindent 8 }}
+      {{- if not .Values.existingSecret }}
+      annotations:
+        checksum/secret: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
+      {{- end }}
+    spec:
+      {{- include "murmur.imagePullSecrets" . | nindent 6 }}
+      # The image starts as root and drops to HERMES_UID itself.
+      terminationGracePeriodSeconds: 60
+      containers:
+        - name: hermes
+          image: {{ include "murmur.image" (dict "image" $h.image "global" .Values.global "default" "") }}
+          imagePullPolicy: {{ $h.image.pullPolicy }}
+          args: ["gateway", "run"]
+          ports:
+            - name: dashboard
+              containerPort: 9119
+          env:
+            - name: HERMES_UID
+              value: "1000"
+            - name: HERMES_GID
+              value: "1000"
+            - name: HERMES_DASHBOARD
+              value: "1"
+            - name: HERMES_DASHBOARD_BASIC_AUTH_USERNAME
+              value: {{ .Values.hermesAuth.username | quote }}
+            - name: HERMES_DASHBOARD_BASIC_AUTH_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "murmur.secretName" . }}
+                  key: hermes-password
+            - name: HERMES_DASHBOARD_BASIC_AUTH_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "murmur.secretName" . }}
+                  key: hermes-secret
+            # Routines and Telegram run in Hermes's messaging gateway.
+            - name: HERMES_GATEWAY_BOOTSTRAP_STATE
+              value: running
+            # The image is Umbrel's; off an Umbrel, its agents shouldn't think they're on one.
+            - name: HERMES_UMBREL_CONTEXT
+              value: "0"
+            {{- with $h.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          volumeMounts:
+            - name: data
+              mountPath: /opt/data
+          startupProbe:
+            tcpSocket:
+              port: dashboard
+            periodSeconds: 5
+            failureThreshold: 60
+          livenessProbe:
+            tcpSocket:
+              port: dashboard
+            periodSeconds: 30
+          {{- with $h.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+      volumes:
+        - name: data
+          {{- if $h.persistence.enabled }}
+          persistentVolumeClaim:
+            claimName: {{ default (include "murmur.hermesHost" .) $h.persistence.existingClaim }}
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+      {{- with $h.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $h.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $h.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+---
+# Only Murmur needs to reach Hermes; it isn't exposed outside the cluster.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "murmur.hermesHost" . }}
+  labels:
+    {{- include "murmur.labels" . | nindent 4 }}
+    app.kubernetes.io/component: hermes
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "murmur.selectorLabels" (dict "ctx" . "component" "hermes") | nindent 4 }}
+  ports:
+    - name: dashboard
+      port: 9119
+      targetPort: dashboard
+{{- end }}

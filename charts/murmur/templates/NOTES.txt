@@ -1,0 +1,16 @@
+Murmur is starting.
+{{ if .Values.ingress.enabled }}
+Open it at:
+{{- range .Values.ingress.hosts }}
+  http{{ if $.Values.ingress.tls }}s{{ end }}://{{ .host }}
+{{- end }}
+{{- else }}
+Open it with a port-forward, then http://localhost:3000 :
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "murmur.fullname" . }} 3000:{{ .Values.service.port }}
+{{- end }}
+
+Its password:
+  kubectl -n {{ .Release.Namespace }} get secret {{ include "murmur.secretName" . }} -o jsonpath='{.data.murmur-password}' | base64 -d; echo
+{{ if .Values.hermes.enabled }}
+On first run, choose the Hermes built into Murmur.
+{{- end }}
