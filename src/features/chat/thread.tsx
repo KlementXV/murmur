@@ -38,7 +38,7 @@ import { ApprovalCard } from './approval-card'
 import { ClarifyCard } from './clarify-card'
 import { SecretCard } from './secret-card'
 import { MessageActions } from './message-actions'
-import { MentionText, MentionsProvider } from './mention'
+import { MentionText, MentionsProvider, type MentionMember } from './mention'
 import { MessageMenu, useLongPress, type MenuAction } from './message-menu'
 import { useCopy } from './use-copy'
 import { AsideCard, CommandCard } from './side-cards'
@@ -457,6 +457,8 @@ type Props = Handlers &
     className?: string
     /** Which chat the files in it belong to, and how widgets talk back. */
     media?: MediaContext
+    /** A group's members, who its messages' @names mean before anyone else. */
+    mentions?: MentionMember[]
   }
 
 /**
@@ -537,6 +539,7 @@ export function Thread({
   footer,
   className,
   media = NO_MEDIA,
+  mentions,
   editableId,
   editingId,
   onEdit,
@@ -778,6 +781,33 @@ export function Thread({
     el.scrollTop = el.scrollHeight
   })
 
+  // A window that changes shape (a phone turned, a folding one opened or closed, the keyboard coming up) keeps a
+  // thread that was at its end at its end. The words wrap anew and the browser moves the scroll to fit, which
+  // reads as a scroll up to what follows the reply; so where you were is noted before the window moves, not after.
+  useEffect(() => {
+    const el = scrollRef.current
+    if (!el) return
+    let atEnd = true
+    let until = 0
+    const onScroll = () => {
+      if (performance.now() > until) atEnd = el.scrollHeight - el.scrollTop - el.clientHeight < 32
+    }
+    const ro = new ResizeObserver(() => {
+      if (!atEnd) return
+      until = performance.now() + 600
+      settleUntil.current = performance.now() + SETTLE_MS
+      el.scrollTop = el.scrollHeight
+      void scrollToBottom('instant')
+    })
+    onScroll()
+    el.addEventListener('scroll', onScroll, { passive: true })
+    ro.observe(el)
+    return () => {
+      el.removeEventListener('scroll', onScroll)
+      ro.disconnect()
+    }
+  }, [scrollRef, scrollToBottom])
+
   // Older rows join a screen before you reach them, and you stay on the lines
   // you were reading. Watched afresh after each, so one that still leaves you
   // near the top brings the next.
@@ -934,7 +964,7 @@ export function Thread({
   return (
     <MotionConfig reducedMotion="user">
       <MediaProvider value={media}>
-        <MentionsProvider>
+        <MentionsProvider members={mentions}>
           <div className={cn('hue-scope relative h-full min-h-0', className)}>
             <div ref={scrollRef} className="h-full overflow-y-auto overscroll-contain" role="log" aria-label="Messages">
               <div ref={contentRef} className="flex min-h-full flex-col">

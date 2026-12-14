@@ -10,7 +10,7 @@ import { useQuery, useQueryClient, type QueryClient } from '@tanstack/react-quer
 import { api } from '@/hermes/rest'
 import { useEffect, useMemo } from 'react'
 import { gateway, openSoon, rpc } from '@/hermes/gateway'
-import { ensureAgentTimezone } from '@/state/timezone'
+import { ensureAgentTimezone, madeHere } from '@/state/timezone'
 import { forgetInheritedMail } from '@/state/mail'
 import { hideDesktopToolsets } from '@/state/toolsets'
 import { ensureUmbrelContext } from '@/state/umbrel-context'
@@ -162,7 +162,8 @@ const VOICE_NOTE = '[Note: this message is a delegation'
 export function readable(raw: string | null | undefined, { files = true } = {}) {
   // Hermes names a chat started on a call after the note it adds for the model, when it can't reach
   // the model to name it properly. That's nobody's title: the chat goes by your words instead.
-  if (!raw || raw.startsWith(VOICE_NOTE)) return ''
+  // Nor is a routine's brief to the agent, which opens a run carried on in a chat of its own.
+  if (!raw || raw.startsWith(VOICE_NOTE) || isRunBrief(raw)) return ''
   const { text: whole, attachments } = parseUserMessage(raw)
   // A message that answers parts of a reply goes by what was written under them (or the first passage, sent by itself).
   const { quotes, text: under } = splitQuotes(whole)
@@ -239,13 +240,17 @@ const quietRun = (s: LastSession) =>
  * Whether Hermes's newest chat is one of a routine's runs (asked once per
  * chat). A run with nothing to say gives way to the newest chat that did say
  * something: a conversation, or a run with a result. Each run is read once.
+ * So does a chat nothing's been said in yet: the Hermes Agent dashboard's Chat
+ * page starts one each time it's opened, and one Murmur just started is still
+ * on its way (it's in its own chat screen till then).
  */
 export async function placeLastChats<P extends Profile>(profiles: P[]): Promise<P[]> {
   return Promise.all(
     profiles.map(async (p) => {
       if (!p.last_session?.id) return p
-      const last = { ...p.last_session, run: Boolean(await runOf(p.name, p.last_session.id).catch(() => null)) }
-      if (!quietRun(last)) return { ...p, last_session: await reported(p.name, last) }
+      const blank = p.last_session.message_count === 0
+      const last = blank ? p.last_session : { ...p.last_session, run: Boolean(await runOf(p.name, p.last_session.id).catch(() => null)) }
+      if (!blank && !quietRun(last)) return { ...p, last_session: await reported(p.name, last) }
       try {
         const res = await api.get<{ sessions?: LastSession[] }>(
           `/api/sessions?profile=${encodeURIComponent(p.name)}&limit=8&order=recent&min_messages=1`,
@@ -584,10 +589,17 @@ export async function createAgent(input: AgentInput, hermes: string | null = fir
   // As Hermes will list it: Hermes starts a new agent on the main agent's model.
   const { model, provider } = profiles.find((p) => p.is_default) ?? {}
   hatching.set(id, toAgent({ name: id, is_default: false, description: input.role, ui_meta: meta, model, provider }))
+  madeHere(id)
   try {
     // The socket twin of POST /api/profiles: unlike REST it also carries over
-    // API keys, so the new agent can think straight away.
-    await rpc('profiles.create', { name: id, description: input.role, soul: input.soul, share_auth: true }, 120_000, hermes)
+    // API keys, so the new agent can think straight away. From 1.0, Hermes
+    // fetches its default plugins for the agent first, for up to two minutes:
+    // an answer that's later still may have made it.
+    await rpc('profiles.create', { name: id, description: input.role, soul: input.soul, share_auth: true }, 180_000, hermes).catch(
+      async (e) => {
+        if (!(await listProfiles<Profile>({}, hermes).catch(() => [])).some((p) => p.name === id)) throw e
+      },
+    )
   } catch (e) {
     hatching.delete(id)
     setPendingLook(id)

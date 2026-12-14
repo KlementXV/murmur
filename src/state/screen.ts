@@ -23,6 +23,7 @@ import { create } from 'zustand'
 import { api, hermesSocket } from '@/hermes/rest'
 import { gateway, rpc, type GatewayEvent } from '@/hermes/gateway'
 import { agentIdOn, byHermes, firstHermes, hermesOf, mainOn, scoped } from '@/hermes/instance'
+import { togglePlugin } from '@/hermes/plugins'
 import { rememberedSet, upkeep } from '@/lib/upkeep'
 import type { GatewayEventMap } from '@/hermes/vendor/gateway-events'
 import type {
@@ -321,7 +322,7 @@ async function showBrowser(profile: string, plugin: Plugin) {
     config: { browser: { headed: true }, bot_desktop: { auto_start: true, min_free_memory_mb: 512 } },
   })
   if (plugin && plugin.status !== 'enabled')
-    await rpc('plugins.manage', { action: 'toggle', key: plugin.key, enable: true, profile })
+    await togglePlugin(profile, plugin.key, true)
   // Not waited for: the browser shows without it, and a clone can take a while.
   else if (!plugin) void addScreenPlugin(profile)
 }
@@ -335,8 +336,8 @@ async function showBrowser(profile: string, plugin: Plugin) {
 export const SCREEN_PLUGIN_SOURCE = {
   repo: 'getumbrel/hermes-agent-umbrel',
   path: 'umbrel-context/plugins/murmur-screen',
-  // v0.23.2 (Hermes's installer takes only a full commit)
-  ref: '780f65d0835843fc07c7f12e720ee5377a19669c',
+  // v1.0.0-1 (Hermes's installer takes only a full commit)
+  ref: 'b3e2e17dec91b6dd7f37c4112dac241295dd9da0',
 } as const
 
 const adding = new Map<string, Promise<void>>()

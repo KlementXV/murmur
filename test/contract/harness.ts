@@ -2,7 +2,7 @@
 // Murmur ships its built-in one, and Murmur's own server signed in to it.
 
 import { execFile, spawn, type ChildProcess } from 'node:child_process'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { chmodSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -14,6 +14,13 @@ const root = fileURLToPath(new URL('../..', import.meta.url))
 
 export const HERMES_USERNAME = 'murmur'
 export const HERMES_PASSWORD = 'contract-test-password'
+
+/**
+ * Umbrel's Hermes image (getumbrel/hermes-agent-umbrel, or a local build of it),
+ * rather than Hermes's own: it adds local voices and the ChatGPT voice (the
+ * murmur-voice plugin), and Piper and Whisper for them to stand on.
+ */
+export const isUmbrelImage = (image: string) => /hermes-agent-umbrel/.test(image)
 
 /** The Hermes Murmur ships (the umbrelOS package's), unless HERMES_IMAGE names another. */
 export function hermesImage({ pinned = false } = {}) {
@@ -67,16 +74,19 @@ async function mailPlugin(): Promise<{ dir: string; done: () => void } | null> {
   if (MAIL_PLUGIN !== 'pinned') return { dir: resolve(MAIL_PLUGIN), done: () => {} }
   const pinned = hermesImage({ pinned: true })
   const dir = mkdtempSync(join(tmpdir(), 'murmur-mail-plugin-'))
+  // The folder becomes the plugin's in Hermes, which must read it: it skips a plugin it can't, and then
+  // installs nothing on demand either (such as ElevenLabs's SDK).
+  chmodSync(dir, 0o755)
   const holder = `murmur-contract-plugin-${process.pid}`
   try {
-    await run('docker', ['rm', '-f', holder]).catch(() => {})
+    await run('docker', ['rm', '-fv', holder]).catch(() => {})
     await run('docker', ['create', '--name', holder, pinned], { maxBuffer: 1 << 20 })
     await run('docker', ['cp', `${holder}:/opt/hermes/plugins/murmur-mail/.`, dir])
   } catch (error) {
     rmSync(dir, { recursive: true, force: true })
     throw new Error(`No murmur-mail plugin in the pinned Hermes image (${pinned}) to test with: ${String(error)}`)
   } finally {
-    await run('docker', ['rm', '-f', holder]).catch(() => {})
+    await run('docker', ['rm', '-fv', holder]).catch(() => {})
   }
   return { dir, done: () => rmSync(dir, { recursive: true, force: true }) }
 }
@@ -91,7 +101,7 @@ export type HermesContainer = { name: string; image: string; url: string; versio
 export async function startHermes(image = hermesImage()): Promise<HermesContainer> {
   const name = `murmur-contract-${process.pid}`
   const port = await freePort()
-  await run('docker', ['rm', '-f', name]).catch(() => {})
+  await run('docker', ['rm', '-fv', name]).catch(() => {})
   const plugin = await mailPlugin()
   await run('docker', [
     plugin ? 'create' : 'run', ...(plugin ? [] : ['-d']), '--name', name,
@@ -105,6 +115,9 @@ export async function startHermes(image = hermesImage()): Promise<HermesContaine
     '-e', 'HERMES_DASHBOARD_BASIC_AUTH_SECRET=contract-test-session-secret',
     '-e', 'HERMES_GATEWAY_BOOTSTRAP_STATE=running',
     '-e', 'HERMES_UMBREL_CONTEXT=0',
+    // From 1.0, Hermes fetches its default plugins from GitHub as it starts and as each agent is
+    // made (up to two minutes an agent): offline, the suite tests Murmur rather than the network.
+    '-e', 'HERMES_DISABLE_LAZY_INSTALLS=1',
     image, 'gateway', 'run',
   ], { maxBuffer: 1 << 20 })
   if (plugin) {
@@ -121,7 +134,8 @@ export async function startHermes(image = hermesImage()): Promise<HermesContaine
       ({ stdout, stderr }) => stdout + stderr,
       (error: Error) => `Couldn’t read the logs: ${error.message}`,
     )
-  const stop = async () => void (await run('docker', ['rm', '-f', name]).catch(() => {}))
+  // With the data Hermes kept, which its image gives a volume of its own.
+  const stop = async () => void (await run('docker', ['rm', '-fv', name]).catch(() => {}))
   try {
     const version = await until('Hermes to start', 180_000, async () => {
       const status = (await (await fetch(`${url}/api/status`)).json()) as { version?: string; gateway_running?: boolean }

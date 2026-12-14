@@ -13,12 +13,13 @@ import { useQuery } from '@tanstack/react-query'
 import { useHermesConnection, type ConnectionRequest, type HermesConnection } from '@/state/connection'
 import { looksFinished, useSsoSignIn } from '@/state/sign-in'
 import { fetchSetup, setupKey } from '@/state/setup'
-import { isBuiltinHermes, isUmbrelHermes } from './describe'
+import { isBuiltinHermes, isUmbrelHermes, tokenError } from './describe'
 import { BackPill, STEP_COLUMN, StepHeader } from '@/features/onboarding/step'
 import { BrandHeader } from './brand-header'
 import { Field, Note, PasswordField, StatusDot } from './fields'
 import { NearbyList, placeOf, useNearbyHermes, type NearbyHermes } from './nearby'
 import { SsoSteps } from './sso-steps'
+import { haptic } from '@/lib/haptics'
 
 // "Connect to Hermes": where a standalone Murmur learns which Hermes to use.
 // Type an address, Murmur checks it as you leave the field (and opens the
@@ -186,7 +187,7 @@ export function HermesConnectionFormView({
       setPasted('')
       return void sso.start({ url: url.trim() })
     }
-    void connect({ url: url.trim(), ...(showAuth && username.trim() ? { username: username.trim(), password } : {}) })
+    void connect({ url: url.trim(), ...(!tokenError(facts) && showAuth && username.trim() ? { username: username.trim(), password } : {}) })
   }
 
   /** The address the sign-in ended on: it goes as soon as it looks like one. */
@@ -234,6 +235,7 @@ export function HermesConnectionFormView({
     }
     setResult(answer)
     if (answer.status === 'connected') {
+      haptic('success')
       setPhase('connected')
       setPassword('')
       if (!via) setUrl(answer.url)
@@ -244,9 +246,11 @@ export function HermesConnectionFormView({
     setPhase('idle')
     setPicked(undefined)
     // Opened only on the way to a password: one the Hermes asks for, or one being typed.
-    if (answer.status === 'needs-login' && (wantsPassword(answer) || !!req.username))
+    if (answer.status === 'needs-login' && !tokenError(answer) && (wantsPassword(answer) || !!req.username))
       reveal(req.username ? 'password' : 'username')
     if (answer.status === 'bad-login') passwordRef.current?.select()
+    // Refused, or nothing there: felt. (Asking for a password is the way on, not a failure.)
+    if (answer.status === 'bad-login' || answer.status === 'unreachable') haptic('warning')
   }
 
   // Escape is Back, as the pill is (not while connecting).
@@ -268,10 +272,10 @@ export function HermesConnectionFormView({
     if (result && result.status !== 'connected' && (field === 'url' ? result.status === 'unreachable' : result.status === 'bad-login')) {
       setResult(undefined)
     }
-    if (field === 'url' && result?.status === 'connected') setResult(undefined)
+    if (field === 'url' && (result?.status === 'connected' || tokenError(result))) setResult(undefined)
   }
 
-  const urlError = status === 'unreachable' ? result?.error : undefined
+  const urlError = status === 'unreachable' ? result?.error : tokenError(facts)
   const authError = status === 'bad-login' ? result?.error : undefined
   // needs-login normally just opens the fields; anything else it says is worth showing.
   const unsupported = status === 'needs-login' && result?.mode === 'password' && result.error && !/username and password\.$/.test(result.error) ? result.error : undefined
@@ -364,7 +368,7 @@ export function HermesConnectionFormView({
         {sso.phase.step !== 'idle' && <SsoSteps key="sso" phase={sso.phase} pasted={pasted} onPaste={onPaste} onCancel={sso.cancel} />}
       </AnimatePresence>
 
-      {!signingIn && (offersPassword || !offersSso) && (
+      {!signingIn && !tokenError(facts) && (offersPassword || !offersSso) && (
         <div className="mt-5">
           <button
             type="button"
@@ -441,35 +445,37 @@ export function HermesConnectionFormView({
 
   if (step) {
     return (
-      <form
-        onSubmit={submit}
-        noValidate
-        className={`relative flex min-h-dvh flex-col safe-top md:justify-center md:py-12 ${STEP_COLUMN}`}
-        style={{ '--hue': HUE } as React.CSSProperties}
-      >
-        <StepHeader
-          animate
-          focus
-          title="Connect to Hermes"
-          body="Murmur works with any Hermes. Pick one it found, or enter its address."
-          before={onBack && <BackPill onClick={onBack} disabled={phase !== 'idle'} />}
-          className="pb-8 md:pt-0"
-        />
-        <div className="flex-1 animate-rise [animation-delay:120ms] md:flex-none">{fields}</div>
-        {/* Phones: pinned under the thumb. Wide: right under the fields. */}
-        <div className="sticky bottom-0 -mx-5 bg-bg px-5 pt-3 pb-[max(24px,env(safe-area-inset-bottom))] md:static md:pt-9 md:pb-0">
-          {button}
-          {below && <div className="mt-3 flex justify-center">{below}</div>}
-          <div className={cn('flex justify-center md:mt-8', below ? 'mt-2' : 'mt-5')}>
-            <ByUmbrel />
+      <div className="safe-x">
+        <form
+          onSubmit={submit}
+          noValidate
+          className={`relative flex min-h-dvh flex-col safe-top md:justify-center md:py-12 ${STEP_COLUMN}`}
+          style={{ '--hue': HUE } as React.CSSProperties}
+        >
+          <StepHeader
+            animate
+            focus
+            title="Connect to Hermes"
+            body="Murmur works with any Hermes. Pick one it found, or enter its address."
+            before={onBack && <BackPill onClick={onBack} disabled={phase !== 'idle'} />}
+            className="pb-8 md:pt-0"
+          />
+          <div className="flex-1 animate-rise [animation-delay:120ms] md:flex-none">{fields}</div>
+          {/* Phones: pinned under the thumb. Wide: right under the fields. */}
+          <div className="sticky bottom-0 -mx-5 bg-bg px-5 pt-3 pb-[max(24px,env(safe-area-inset-bottom))] md:static md:pt-9 md:pb-0">
+            {button}
+            {below && <div className="mt-3 flex justify-center">{below}</div>}
+            <div className={cn('flex justify-center md:mt-8', below ? 'mt-2' : 'mt-5')}>
+              <ByUmbrel />
+            </div>
           </div>
-        </div>
-      </form>
+        </form>
+      </div>
     )
   }
 
   return (
-    <form onSubmit={submit} noValidate className="flex min-h-dvh flex-col bg-bg safe-top md:justify-center md:py-12" style={{ '--hue': HUE } as React.CSSProperties}>
+    <form onSubmit={submit} noValidate className="flex min-h-dvh flex-col bg-bg safe-top safe-x-centred-5 md:justify-center md:py-12" style={{ '--hue': HUE } as React.CSSProperties}>
       {/* The pre-app column: the app's 20px gutter, as wide as the onboarding steps that follow. */}
       <div className="mx-auto w-full max-w-[30rem] flex-1 px-5 pt-14 md:flex-none md:pt-0">
         {/* Connected: the two of them hop, then the app takes over. */}
@@ -525,7 +531,7 @@ export function CurrentStatus({
         ? builtin
           ? 'Not responding'
           : 'Can’t reach Hermes'
-        : 'Needs signing in'
+        : tokenError(c) ? 'Needs access' : 'Needs signing in'
   const where = builtin ? 'Comes with Murmur' : umbrel ? 'On this Umbrel' : hostOf(c.url)
   const subtitle =
     builtin && !ok && !starting
@@ -554,7 +560,7 @@ export function CurrentStatus({
   }
 
   return (
-    <ListGroup footer={footer}>
+    <ListGroup footer={tokenError(c) ?? footer}>
       <ListRow icon={<StatusDot tone={tone} />} title={title} subtitle={subtitle} />
       {onForget && (
         <ListRow
@@ -604,8 +610,8 @@ export function ManagedHermes({ connection: c, starting }: { connection: HermesC
 }
 
 /** Whether a Hermes's answer leads to its password fields: it takes a password, and not single sign-on too. */
-function wantsPassword(c: Pick<HermesConnection, 'signIns'>) {
-  return !c.signIns || (c.signIns.includes('password') && !c.signIns.includes('sso'))
+function wantsPassword(c: HermesConnection) {
+  return !tokenError(c) && (!c.signIns || (c.signIns.includes('password') && !c.signIns.includes('sso')))
 }
 
 function hostOf(url: string) {

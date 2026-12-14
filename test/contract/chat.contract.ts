@@ -9,13 +9,13 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { createAskAgain, liftsAt, MARGIN_MS } from '../../server/ask-again.ts'
 import { openSocket, type HermesSocket } from '../../server/socket.ts'
 import { createWatcher, type Moment } from '../../server/watch.ts'
-import { canContinue, clearUnread, ContinueError, copyChat, nameCopy, titleTaken, updateChat } from '@/state/chats'
+import { branchChat, canContinue, clearUnread, ContinueError, copyChat, nameCopy, titleTaken, updateChat } from '@/state/chats'
 import { fetchChatRows } from '@/state/agents'
 import { askRead, isUnread, useSeen } from '@/state/seen'
-import { errandsOf, isYours, sentItems, wakeItems, type SavedRow } from '@/features/chat/wake'
+import { errandsOf, isYours, sentItems, wakeItems, wakeReason, type SavedRow } from '@/features/chat/wake'
 import { holdsSummary } from '@/features/chat/compaction'
 import { limitLiftsAt, limitWait } from '@/features/chat/errors'
-import { api, connect, modelRequests, MURMUR, newChat, q, sleep, turn, whenIdle, type Socket } from './client'
+import { agentName, api, connect, GATEWAY, modelRequests, MURMUR, newChat, q, removeAgent, sleep, turn, UMBREL_IMAGE, whenIdle, type Socket } from './client'
 import type { GatewayEvent } from '@/hermes/gateway'
 import { toolsTag } from './fake-model'
 
@@ -25,7 +25,7 @@ beforeAll(async () => {
 })
 afterAll(() => socket?.close())
 
-type Row = { id: number; role: string; content: string | null; timestamp: number; tool_calls?: unknown[]; tool_call_id?: string; tool_name?: string; display_kind?: string | null; display_metadata?: unknown; display_content?: string | null }
+type Row = { id: number; role: string; content: string | null; timestamp: number; tool_calls?: unknown[]; tool_call_id?: string; tool_name?: string; display_kind?: string | null; display_metadata?: unknown; display_content?: string | null; _compressed_summary?: boolean }
 
 /** A chat's saved messages, the way the app loads them (oldest first). */
 async function history(stored: string, agent = 'default') {
@@ -36,15 +36,24 @@ async function history(stored: string, agent = 'default') {
 describe('a turn', () => {
   it('makes a chat with a runtime id and a stored id, and the model it uses', async () => {
     const { runtime, stored, created } = await newChat(socket)
-    expect(runtime).toMatch(/^[0-9a-f]{8}$/)
-    expect(stored).toMatch(/^\d{8}_\d{6}_[0-9a-f]+$/)
+    if (GATEWAY) {
+      // One id for the chat, live or stored.
+      expect(runtime).toMatch(/^local-[0-9a-f]{64}$/)
+      expect(stored).toBe(runtime)
+    } else {
+      expect(runtime).toMatch(/^[0-9a-f]{8}$/)
+      expect(stored).toMatch(/^\d{8}_\d{6}_[0-9a-f]+$/)
+    }
     expect(created.info).toMatchObject({ model: 'murmur-fake-small' })
   })
 
   it('names the provider once the chat is live', async () => {
     const { runtime } = await newChat(socket)
     await turn(socket, runtime, 'Hi [[say: Hi]]')
-    const info = await socket.event('session.info', runtime)
+    // (A gateway Hermes also sends a chat's info as its turn is taken in, before it says the model.)
+    const info = await socket.until('the chat’s model', () =>
+      socket.of(runtime).find((e) => e.type === 'session.info' && (e.payload as { model?: string }).model),
+    )
     expect(info.payload).toMatchObject({ model: 'murmur-fake-small', provider: expect.stringContaining('fake'), reasoning_effort: expect.any(String) })
   })
 
@@ -67,11 +76,13 @@ describe('a turn', () => {
   it('names the chat from the first message, then from the model', async () => {
     const { runtime } = await newChat(socket)
     await turn(socket, runtime, 'Plan a picnic [[say: Sure]]')
-    const title = await socket.until('a model-made title', () =>
-      socket.of(runtime).find((e) => e.type === 'session.title' && (e.payload as { title: string }).title.startsWith('Contract test')),
-    )
+    // A gateway Hermes says a chat's name in its info (which chats.ts reads too); the dashboard said it as a title.
+    const named = (type: string) => () =>
+      socket.of(runtime).find((e) => e.type === type && String((e.payload as { title?: unknown }).title ?? '').startsWith('Contract test'))
+    const title = await socket.until('a model-made title', named(GATEWAY ? 'session.info' : 'session.title'))
     expect(title.payload).toMatchObject({ title: expect.stringMatching(/^Contract test/) })
-    expect(await socket.request('session.title', { session_id: runtime })).toMatchObject({ title: expect.stringMatching(/^Contract test/) })
+    if (GATEWAY) expect(await socket.request('session.info', { session_id: runtime })).toMatchObject({ title: expect.stringMatching(/^Contract test/) })
+    else expect(await socket.request('session.title', { session_id: runtime })).toMatchObject({ title: expect.stringMatching(/^Contract test/) })
   })
 
   it('saves the turn as rows the app can read back', async () => {
@@ -155,10 +166,14 @@ describe('a turn', () => {
     })
     // What tells the person's devices (server/watch.ts), the way notifications.contract.ts runs it.
     const moments: Moment[] = []
+    let watch: ReturnType<typeof createWatcher> | undefined
     const serverSocket = await new Promise<HermesSocket>((open) => {
-      const s = openSocket({ socketUrl: async () => new URL('/hermes/api/ws', MURMUR.replace(/^http/, 'ws')) }, { onOpen: () => open(s) })
+      const s = openSocket(
+        { socketUrl: async () => new URL('/hermes/api/ws', MURMUR.replace(/^http/, 'ws')) },
+        { onOpen: () => open(s), onEvent: (event) => watch?.heard(event) },
+      )
     })
-    const watch = createWatcher({ call: serverSocket.call, get: (path) => api.get(path).catch(() => null), tell: (m) => void moments.push(m) })
+    watch = createWatcher({ call: serverSocket.call, get: (path) => api.get(path).catch(() => null), tell: (m) => void moments.push(m) })
     const app = await connect()
     try {
       const { runtime, stored } = await newChat(app)
@@ -197,12 +212,15 @@ describe('a turn', () => {
         ['user', text],
         ['assistant', 'The limit has lifted.'],
       ])
-      // The person hears of it like any reply that finishes with the app gone.
-      for (const deadline = Date.now() + 30_000; !moments.some((m) => m.kind === 'note' && m.note.tag === `murmur:chat:${stored}`); await sleep(300)) {
+      // The person hears of it like any reply that finishes with the app gone. A chat's note takes the place of the
+      // one before it on their devices (they share its tag), so what's left there is the answer. (The watcher may
+      // have told of the turn that stopped too, when it saw that one end.)
+      const told = () => moments.filter((m): m is Extract<Moment, { kind: 'note' }> => m.kind === 'note' && m.note.tag === `murmur:chat:${stored}`)
+      for (const deadline = Date.now() + 30_000; told().at(-1)?.note.body !== 'The limit has lifted.'; await sleep(300)) {
         await watch.chats()
         if (Date.now() > deadline) throw new Error(`Not told: ${JSON.stringify(moments)}`)
       }
-      expect(moments.find((m) => m.kind === 'note' && m.note.tag === `murmur:chat:${stored}`)).toMatchObject({ note: { body: 'The limit has lifted.' } })
+      expect(told().at(-1)).toMatchObject({ note: { body: 'The limit has lifted.' } })
       // And then it's forgotten.
       for (const deadline = Date.now() + 30_000; asks.list('h').length; await sleep(500))
         if (Date.now() > deadline) throw new Error('Still kept after it was asked')
@@ -247,7 +265,8 @@ describe('around a turn', () => {
   it('switches one chat’s model and thinking, leaving the agent’s alone', async () => {
     const { runtime } = await newChat(socket)
     // Hermes 0.22.5 drops a pick that lands while the chat's agent is still being built, so pick once it's up.
-    await socket.event('session.info', runtime)
+    // (A gateway Hermes builds it for a turn, and takes a pick before.)
+    if (!GATEWAY) await socket.event('session.info', runtime)
     const { provider } = await api.get('/api/model/options')
     // What chats.ts sends when a chat's model is picked.
     const set = await socket.request('config.set', { session_id: runtime, key: 'model', value: `murmur-fake-large --provider ${provider} --session` })
@@ -261,6 +280,24 @@ describe('around a turn', () => {
     )
     expect(mine.at(-1)?.body).toMatchObject({ model: 'murmur-fake-large', reasoning_effort: 'high' })
     expect((await api.get('/api/model/info')).model).toBe('murmur-fake-small')
+  })
+
+  // On a gateway Hermes the chat keeps its own model and thinking, and says so when it's opened again
+  // (chats.ts restorePick leaves them be there: one picked on another device stays). Hermes 0.23 and
+  // older forget the model once they let the chat go, which this browser puts back.
+  it.runIf(GATEWAY)('keeps a chat’s own model and thinking for when it’s opened again, and says so', async () => {
+    const { runtime, stored } = await newChat(socket)
+    const { provider } = await api.get('/api/model/options')
+    await socket.request('config.set', { session_id: runtime, key: 'model', value: `murmur-fake-large --provider ${provider} --session` })
+    await socket.request('config.set', { session_id: runtime, key: 'reasoning', value: 'high' })
+    await turn(socket, runtime, 'Hi [[say: Hello]]')
+    const other = await connect()
+    try {
+      const res = await other.request<{ info?: { model?: string; reasoning_effort?: string } }>('session.resume', { session_id: stored, profile: 'default' })
+      expect(res.info).toMatchObject({ model: 'murmur-fake-large', reasoning_effort: 'high' })
+    } finally {
+      other.close()
+    }
   })
 
   it('has no goal set on a new chat', async () => {
@@ -314,12 +351,132 @@ describe('a running turn', () => {
     expect(await status()).not.toBe('working')
   })
 
+  it('takes a message sent the moment it is stopped as a turn of its own, answered', async () => {
+    // Stop, then send at once (src/state/chats.ts stop and send): the message waits for the stop, it isn't refused.
+    const { runtime, stored } = await newChat(socket)
+    const from = socket.events.length
+    await socket.request('prompt.submit', { session_id: runtime, text: `Count [[slow: 200]] [[say: ${'one two three four five six seven eight nine ten '.repeat(3)}]]`, profile: 'default' })
+    await socket.until('the reply under way', () => socket.events.slice(from).find((e) => e.type === 'message.delta' && e.session_id === runtime))
+    await socket.request('session.interrupt', { session_id: runtime })
+    await socket.request('prompt.submit', { session_id: runtime, text: 'Next [[say: Two]]', profile: 'default' })
+    const done = await socket.until('the next reply', () =>
+      socket.events
+        .slice(from)
+        .find((e) => e.type === 'message.complete' && e.session_id === runtime && (e.payload as { text?: string }).text === 'Two'),
+    )
+    expect(done).toBeDefined()
+    const rows = await history(stored)
+    expect(rows.filter((r) => r.role === 'user').map((r) => r.content)).toContain('Next [[say: Two]]')
+    expect(rows.at(-1)).toMatchObject({ role: 'assistant', content: 'Two' })
+  })
+
   it('takes a nudge mid-turn with session.steer', async () => {
     const { runtime } = await newChat(socket)
     await socket.request('prompt.submit', { session_id: runtime, text: 'Go [[slow: 200]] [[say: a b c d e f g h]]' })
     await socket.event('message.delta', runtime)
     await expect(socket.request('session.steer', { session_id: runtime, text: 'Shorter please' })).resolves.toBeDefined()
     await socket.event('message.complete', runtime)
+  })
+
+  // A nudge with no step left in the reply to take it is answered after that reply, as a reply of its
+  // own, and the reply it came during keeps its words. (Hermes 1.0 answers it in the same turn, from a
+  // first step again, its words going on in the reply's: shared/chat-wire.ts reads that as the old way said it.)
+  it('answers a nudge after the reply it came during, as a reply of its own', async () => {
+    const { runtime, stored } = await newChat(socket)
+    const from = socket.events.length
+    const mine = () => socket.events.slice(from).filter((e) => e.session_id === runtime)
+    const ends = () => mine().filter((e) => e.type === 'message.complete')
+    await socket.request('prompt.submit', { session_id: runtime, text: 'Go [[slow: 200]] [[say: a b c d e f g h]]' })
+    await socket.event('message.delta', runtime)
+    await expect(socket.request('session.steer', { session_id: runtime, text: 'Shorter [[say: Short]]' })).resolves.toMatchObject({ status: 'queued' })
+    await socket.until('the nudge answered', () => (ends().length >= 2 ? true : undefined), 120_000)
+    const turns: string[][] = []
+    for (const e of mine()) {
+      if (e.type === 'message.start') turns.push([])
+      else if (e.type === 'message.delta') turns.at(-1)?.push(String((e.payload as { text?: unknown }).text ?? ''))
+    }
+    expect(mine().flatMap((e) => (e.type === 'message.start' || e.type === 'message.complete' ? [e.type] : []))).toEqual([
+      'message.start',
+      'message.complete',
+      'message.start',
+      'message.complete',
+    ])
+    expect(turns.map((words) => words.join('').trim())).toEqual(['a b c d e f g h', 'Short'])
+    await sleep(500)
+    expect((await history(stored)).filter((r) => r.role === 'user' || r.role === 'assistant').map((r) => [r.role, r.content])).toEqual([
+      ['user', 'Go [[slow: 200]] [[say: a b c d e f g h]]'],
+      ['assistant', 'a b c d e f g h'],
+      ['user', 'Shorter [[say: Short]]'],
+      ['assistant', 'Short'],
+    ])
+  })
+
+  // Too late to steer: the reply's over at Hermes, its end maybe not yet heard in Murmur. Hermes turns
+  // the nudge away rather than keep it for a step that won't come, and Murmur asks it once the reply
+  // has ended there (src/state/chats.ts deliver).
+  it('turns away a nudge that comes once the reply is over, saving nothing of it', async () => {
+    const { runtime, stored } = await newChat(socket)
+    await turn(socket, runtime, 'Go [[say: Done]]')
+    // (Hermes lets the chat go a moment after the reply's end: until then a nudge is still taken.)
+    const running = async () =>
+      (await socket.request<{ sessions?: { id?: string; running?: boolean }[] }>('session.list', { profile: 'default', limit: 10, include_hidden: true })).sessions?.find(
+        (r) => r.id === stored,
+      )?.running === true
+    for (let i = 0; i < 40 && (await running()); i++) await sleep(250)
+    await expect(socket.request('session.steer', { session_id: runtime, text: 'Shorter please' })).resolves.toMatchObject({ status: 'rejected' })
+    await sleep(1500)
+    expect((await history(stored)).map((r) => r.content)).not.toContain('Shorter please')
+  })
+
+  // A nudge as the reply wraps up, after its last word: Hermes 1.0 took it in there and kept it until
+  // the next message, answered only then. Umbrel's image turns it away instead (patch-umbrel-late-steer.py
+  // in hermes-agent-umbrel), as 0.23 did, so Murmur asks it next (src/state/chats.ts deliver). Each
+  // nudge sent through the wrap-up is either answered with this reply or turned away: none is kept.
+  // (Stock 1.0 still keeps one: Murmur can't tell, and the person sees it answered after their next message.)
+  it.skipIf(!UMBREL_IMAGE)('answers a nudge as a reply wraps up, or turns it away, never keeping it for later', async () => {
+    const { runtime, stored } = await newChat(socket)
+    const running = async () =>
+      (await socket.request<{ sessions?: { id?: string; running?: boolean }[] }>('session.list', { profile: 'default', limit: 10, include_hidden: true })).sessions?.find(
+        (r) => r.id === stored,
+      )?.running === true
+    const quiet = async () => {
+      for (let i = 0; i < 60 && (await running()); i++) await sleep(250)
+    }
+    const kept: number[] = []
+    let turnedAway = 0
+    // A reply, then a nudge a little later each time: from its last word until well after Hermes lets the chat go.
+    for (let wait = 0; wait <= 400; wait += 40) {
+      const from = socket.events.length
+      const words = `w${wait} x y z`
+      await socket.request('prompt.submit', { session_id: runtime, text: `Go [[slow: 30]] [[say: ${words}]]` })
+      await socket.until('the whole reply', () =>
+        socket.events
+          .slice(from)
+          .filter((e) => e.session_id === runtime && e.type === 'message.delta')
+          .map((e) => String((e.payload as { text?: unknown }).text ?? ''))
+          .join('')
+          .trim() === words
+          ? true
+          : undefined,
+      )
+      await sleep(wait)
+      const res = await socket.request<{ status?: string }>('session.steer', { session_id: runtime, text: `Nudge [[say: Got ${wait}]]` })
+      await quiet()
+      if (res.status !== 'queued') {
+        turnedAway++
+        continue
+      }
+      // Taken in: answered with nothing else sent (in this reply, or as a turn of its own just after it).
+      const answered = async () =>
+        (await history(stored)).some((r) => r.role === 'assistant' && (r.content ?? '').includes(`Got ${wait}`))
+      let found = await answered()
+      for (let i = 0; i < 20 && !found; i++) found = (await sleep(250), await answered())
+      if (!found) kept.push(wait)
+      await quiet()
+    }
+    expect(kept).toEqual([])
+    // (The nudges did go on past the reply's end at Hermes, where they were turned away.)
+    expect(turnedAway).toBeGreaterThan(0)
   })
 
   // Ask next (/queue): Murmur holds the message while a reply is under way, and sends it the moment
@@ -335,7 +492,7 @@ describe('a running turn', () => {
     await socket.request('prompt.submit', { session_id: runtime, text: 'First [[slow: 100]] [[say: one two three four]]' })
     await socket.until('the reply', () => ends()[0])
     // Straight away, queued in case Hermes is still wrapping the reply up.
-    const next = await socket.request<{ status?: string; user_row_id?: number }>('prompt.submit', {
+    const next = await socket.request<{ status?: string; user_row_id?: number; submission_id?: string }>('prompt.submit', {
       session_id: runtime,
       text: 'Then this [[say: Second]]',
       queued: true,
@@ -352,10 +509,60 @@ describe('a running turn', () => {
     // Murmur learns which saved message it is, from the answer or from its turn's end.
     const row = rows.find((r) => r.content === 'Then this [[say: Second]]')?.id
     expect(next.user_row_id ?? ends()[1].payload?.persisted_turn?.user_row_id).toBe(row)
+    // Where the answer can't say (a gateway Hermes), the turn's end names it by the name it went under.
+    const end = ends()[1].payload?.persisted_turn as { submission_id?: string } | undefined
+    if (next.user_row_id == null) expect(end?.submission_id).toBe(next.submission_id)
+  })
+})
+
+// A widget's answer goes as a hidden message (chats.ts sendHidden): never shown, so Murmur keeps its row to
+// know the turn's end isn't naming a message it's missing.
+describe('a hidden message', () => {
+  it('is named when Hermes takes it, and its turn’s end names it too', async () => {
+    const { runtime, stored } = await newChat(socket)
+    await turn(socket, runtime, 'Hello [[say: Hi]]')
+    const from = socket.events.length
+    const res = await socket.request<{ status?: string; user_row_id?: number }>('prompt.submit', {
+      session_id: runtime,
+      text: 'Picked Tuesday [[say: Tuesday it is]]',
+      profile: 'default',
+      display_kind: 'hidden',
+    })
+    const end = await socket.until('its reply', () =>
+      socket.events.slice(from).find((e): e is GatewayEvent<'message.complete'> => e.type === 'message.complete' && e.session_id === runtime),
+    )
+    const hidden = (await history(stored)).find((r) => r.display_kind === 'hidden')
+    expect(hidden).toBeDefined()
+    expect(end.payload).toMatchObject({ status: 'complete', persisted_turn: { user_row_id: hidden!.id } })
+    // (A gateway Hermes may not say when it takes it: then the turn's end reads the chat again.)
+    if (res.user_row_id != null) expect(res.user_row_id).toBe(hidden!.id)
   })
 })
 
 describe('a helper sent off', () => {
+  // The chat's own agent is named with every call about it (another agent's chats live with that agent on
+  // a gateway Hermes): calling a helper back is one of them, else Hermes looks for it with the main agent.
+  it('is called back from a chat of another agent, and stops', async () => {
+    const agent = agentName('helpers')
+    await socket.request('profiles.create', { name: agent, share_auth: true }, 120_000)
+    try {
+      const { runtime } = await newChat(socket, agent)
+      const goal = 'Take your time [[slow: 400]] [[say: one two three four five six seven eight nine ten eleven twelve]]'
+      await turn(socket, runtime, `Ask a helper [[tool: delegate_task {"goal":"${goal}"}]]`, agent)
+      const started = await socket.until('the helper at work', () =>
+        socket.of(runtime).find((e) => e.type === 'subagent.start' || e.type === 'subagent.progress' || e.type === 'subagent.thinking'),
+      )
+      const helper = String((started.payload as { subagent_id?: unknown }).subagent_id)
+      await expect(socket.request('subagent.interrupt', { session_id: runtime, subagent_id: helper })).resolves.toMatchObject({ found: true })
+      const back = await socket.until('the helper to stop', () => socket.of(runtime).find((e) => e.type === 'subagent.complete'), 60_000)
+      expect((back.payload as { status?: string }).status).not.toBe('completed')
+      // No longer at work, it isn't found, and that's no error: Murmur asks again how it is (chats.ts stopHelper).
+      await expect(socket.request('subagent.interrupt', { session_id: runtime, subagent_id: helper })).resolves.toMatchObject({ found: false })
+    } finally {
+      await removeAgent(agent)
+    }
+  })
+
   it('works in the background, and Hermes wakes the agent with a marked message when it’s back', async () => {
     const { runtime, stored } = await newChat(socket)
     // The goal comes back in the wake, so the woken reply streams slowly too.
@@ -391,9 +598,12 @@ describe('a helper sent off', () => {
     )
     const rows = (await history(stored)) as (Row & SavedRow)[]
     const wake = rows.find((r) => r.display_kind === 'async_delegation_complete')!
+    // (A gateway keeps none of that as data, only in the report's words, which wakeItems reads.)
     expect(wake).toMatchObject({
       role: 'user',
-      display_metadata: { delegation_id: sent.delegation_id, task_count: 1, completed_count: 1, failed_count: 0, duration_seconds: expect.any(Number) },
+      ...(!GATEWAY && {
+        display_metadata: { delegation_id: sent.delegation_id, task_count: 1, completed_count: 1, failed_count: 0, duration_seconds: expect.any(Number) },
+      }),
     })
     expect(answered.payload).toMatchObject({ persisted_turn: { user_row_id: wake.id } })
 
@@ -409,6 +619,68 @@ describe('a helper sent off', () => {
     expect(card).toMatchObject({ kind: 'helper', goal, status: 'done', subagentId: subagent_id, summary: summary?.trim() })
     expect(card.endedAt! - card.startedAt).toBeGreaterThan(0)
   })
+
+  /**
+   * A helper sent off with a reply too long to keep word for word, and back. The goal comes back in the wake,
+   * so the agent's answer to it says the chat is full, and Hermes summarizes it before the next turn starts.
+   */
+  async function backThenSummarized(first: string) {
+    const { runtime, stored } = await newChat(socket)
+    await turn(socket, runtime, first)
+    const goal = 'Look it up [[say: Found it]] [[tokens: 230000]]'
+    // (Words that don't repeat: Hermes cuts a reply that loops.)
+    const long = Array.from({ length: 30_000 }, (_, n) => ((n * 7919) % 104_729).toString(36)).join(' ')
+    const asked = await turn(socket, runtime, `Ask a helper ${toolsTag([{ name: 'delegate_task', args: { goal } }])} [[say: ${long}]]`)
+    expect(asked.payload).toMatchObject({ status: 'complete' })
+    await socket.until('the helper to be back and answered', () =>
+      socket.of(runtime).filter((e) => e.type === 'message.complete').at(2),
+    )
+    await turn(socket, runtime, 'And now? [[say: Done]]')
+
+    const path = `/api/sessions/${stored}/messages?${q('default')}&order=latest&limit=500&include_compacted=true`
+    const rows = (await api.get<{ messages: (Row & SavedRow)[] }>(path)).messages
+    expect(rows.some((r) => holdsSummary(r))).toBe(true)
+    const wake = rows.find((r) => r.role === 'user' && /^\[ASYNC DELEGATION/.test(r.display_content ?? r.content ?? ''))!
+    expect(wake).toBeDefined()
+    return { rows, wake }
+  }
+
+  /** What Murmur makes of it: the helper back, and the wake never a message of yours. */
+  function readsBack(rows: (Row & SavedRow)[], wake: Row & SavedRow) {
+    expect(isYours(wake)).toBe(false)
+    expect(wakeReason(wake, true)).toBe('helpers')
+    const yours = rows.filter((r) => r.role === 'user' && isYours(r)).map((r) => (r.display_content ?? r.content ?? '').split(' ')[0])
+    expect(yours).toEqual(['Hello', 'Ask', 'And'])
+    const dispatch = rows.find((r) => r.role === 'tool' && r.tool_name === 'delegate_task')!
+    expect(sentItems(dispatch, errandsOf(rows)).map((h) => h.status)).toEqual(['done'])
+  }
+
+  it('is back once Hermes has summarized the chat it came back in', async () => {
+    // A chat that opens on a step of the agent's: its summary is a message of its own, and Hermes 1.0 saves
+    // the messages it keeps again with no mark or notes, the wake among them (0.23 and the Umbrel image keep them).
+    const { rows, wake } = await backThenSummarized('Hello [[tool: terminal {"command":"echo hi"}]]')
+    readsBack(rows, wake)
+  })
+
+  it('is back once Hermes has folded its summary of the chat into the message that woke the agent', async () => {
+    // With nothing kept as it was at the head of the chat, the summary opens it as a message of yours, and
+    // when the wake is the first message it keeps, Hermes folds the summary into it (agent/context_compressor.py).
+    const config = `/api/config?${q('default')}`
+    const before = (await api.get<{ compression?: Record<string, unknown> }>(`${config}&include_defaults=false`)).compression ?? {}
+    await api.put(config, { config: { compression: { ...before, protect_first_n: 0 } } })
+    try {
+      const { rows, wake } = await backThenSummarized('Hello [[tool: terminal {"command":"echo hi"}]]')
+      // Hermes shows it without the summary, and unmarked: 0.23 keeps its notes, 1.0 saves it without them
+      // too. The Umbrel image keeps both, and gives it back as what it said.
+      expect(holdsSummary(wake)).toBe(true)
+      expect(wake.display_content).toMatch(/^\[ASYNC DELEGATION/)
+      if (wake.display_kind) expect([wake.display_kind, wake.content]).toEqual(['async_delegation_complete', wake.display_content])
+      else expect(wake.content).not.toMatch(/^\[ASYNC DELEGATION/)
+      readsBack(rows, wake)
+    } finally {
+      await api.put(config, { config: { compression: { ...before, protect_first_n: before.protect_first_n ?? 3 } } })
+    }
+  })
 })
 
 describe('a chat open in two places', () => {
@@ -423,12 +695,91 @@ describe('a chat open in two places', () => {
 
       await socket.request('prompt.submit', { session_id: runtime, text: 'Sent from here [[slow: 50]] [[say: Two]]', profile: 'default' })
       await other.event('message.start', runtime)
-      // The event says nothing of the message; the saved chat already has it.
+      // The event says nothing of the message; the saved chat has it by then. A gateway Hermes saves it
+      // once the agent's ready to answer, before its first words (chats.ts looks again until it's there).
+      if (GATEWAY) await other.event('message.delta', runtime)
       expect((await history(stored)).at(-1)).toMatchObject({ role: 'user', content: 'Sent from here [[slow: 50]] [[say: Two]]' })
       const done = await other.event('message.complete', runtime)
       expect(done.payload).toMatchObject({ text: 'Two', persisted_turn: { user_row_id: expect.any(Number) } })
     } finally {
       other.close()
+    }
+  })
+})
+
+describe('a reply under way', () => {
+  const words = (n: number) => Array.from({ length: n }, (_, i) => `w${i + 1}`).join(' ')
+  /** The reply as the app puts it together from what streams in (src/state/chats.ts). */
+  const streamed = (socket: Socket, runtime: string, from = 0) =>
+    socket.events
+      .slice(from)
+      .filter((e) => e.type === 'message.delta' && e.session_id === runtime)
+      .map((e) => (e.payload as { text?: string }).text ?? '')
+      .join('')
+
+  it('shows a device that opens it mid-reply the steps and the text so far, then the rest', async () => {
+    const { runtime, stored } = await newChat(socket)
+    await turn(socket, runtime, 'First [[say: One]]')
+    const from = socket.events.length
+    const reply = words(30)
+    const steps = toolsTag([{ name: 'terminal', args: { command: 'echo step-one-found' } }])
+    await socket.request('prompt.submit', { session_id: runtime, text: `Look ${steps} [[slow: 150]] [[say: ${reply}]]`, profile: 'default' })
+    await socket.until('the step', () => socket.events.slice(from).find((e) => e.type === 'tool.complete' && e.session_id === runtime))
+    await socket.until('some of the reply', () => (streamed(socket, runtime, from).split(' ').length >= 5 ? true : undefined))
+
+    const other = await connect()
+    try {
+      // How chats.ts opens a chat: its saved rows, then attach.
+      const rows = await history(stored)
+      const asked = rows.findLastIndex((r) => r.role === 'user')
+      expect(rows[asked]?.content).toContain('Look')
+      // The step so far is saved, with what it found.
+      expect(rows.slice(asked + 1).some((r) => r.role === 'tool' && String(r.content).includes('step-one-found'))).toBe(true)
+      const resumed = await other.request('session.resume', { session_id: stored, profile: 'default', source: 'desktop', omit_messages: true, lazy: true })
+      expect(resumed.running || ['working', 'streaming', 'starting'].includes(resumed.status)).toBe(true)
+      // The text so far, from its start (not just what streams from now on).
+      const sofar = String(resumed.inflight?.assistant ?? '').trim()
+      expect(sofar.startsWith('w1 w2 w3')).toBe(true)
+      expect(reply.startsWith(sofar)).toBe(true)
+
+      // Then the rest, live: together, the whole reply once.
+      const at = other.events.length
+      const done = await other.until('the reply', () =>
+        other.events.slice(at).find((e) => e.type === 'message.complete' && e.session_id === resumed.session_id),
+      )
+      expect((done.payload as { text?: string }).text).toBe(reply)
+      const rest = streamed(other, resumed.session_id, at).trim()
+      expect(reply.endsWith(rest)).toBe(true)
+      // Nothing between what it had and what streamed after.
+      const seen = new Set([...sofar.split(' '), ...rest.split(' ')])
+      expect(reply.split(' ').filter((w) => !seen.has(w))).toEqual([])
+    } finally {
+      other.close()
+    }
+  })
+
+  it('picks up after the connection drops mid-reply, missing nothing and repeating nothing', async () => {
+    const mine = await connect()
+    try {
+      const { runtime, stored } = await newChat(mine)
+      const from = mine.events.length
+      const reply = words(40)
+      await mine.request('prompt.submit', { session_id: runtime, text: `Go [[slow: 120]] [[say: ${reply}]]`, profile: 'default' })
+      await mine.until('some of the reply', () => (streamed(mine, runtime, from).split(' ').length >= 5 ? true : undefined))
+      mine.drop()
+      await sleep(1500)
+      await mine.redial()
+      // What the app does on a redial: attach again to the chats it shows, by their saved id (src/state/chats.ts reattach).
+      const again = (await mine.request('session.resume', { session_id: stored, profile: 'default', source: 'desktop', omit_messages: true, lazy: true }))
+        .session_id as string
+      const done = await mine.until('the reply', () =>
+        mine.events.slice(from).find((e) => e.type === 'message.complete' && (e.session_id === runtime || e.session_id === again)),
+      )
+      expect((done.payload as { text?: string }).text).toBe(reply)
+      // Every word once, in order: what was missed while away was replayed.
+      expect(streamed(mine, runtime, from) + (again === runtime ? '' : streamed(mine, again, from))).toBe(reply)
+    } finally {
+      mine.close()
     }
   })
 })
@@ -465,6 +816,24 @@ describe('coming back to a chat', () => {
     expect(rows.messages.at(-1).content).toContain('All the words')
   })
 
+  it('opens a long chat without bringing all of it over the socket', async () => {
+    // A phone opening a long chat reads its newest page over REST and attaches without the rest (chats.ts resume).
+    const { runtime, stored } = await newChat(socket)
+    const long = 'word '.repeat(4000).trim()
+    for (const n of [1, 2, 3, 4, 5]) await turn(socket, runtime, `Turn ${n} [[say: ${long}]]`)
+    await whenIdle(() => socket.request('session.close', { session_id: runtime }))
+    const other = await connect()
+    try {
+      const resumed = await other.request('session.resume', { session_id: stored, profile: 'default', source: 'desktop', omit_messages: true, lazy: true })
+      // The chat is 100 KB; opening it brings back a few.
+      expect(JSON.stringify(resumed).length).toBeLessThan(20_000)
+      const page = await api.get<{ messages: Row[] }>(`/api/sessions/${stored}/messages?${q('default')}&order=latest&limit=4`)
+      expect(page.messages).toHaveLength(4)
+    } finally {
+      other.close()
+    }
+  })
+
   it('reads a long chat back a page at a time, each page counted back from the end', async () => {
     const { runtime, stored } = await newChat(socket)
     for (const n of [1, 2, 3]) await turn(socket, runtime, `Turn ${n} [[say: Reply ${n}]]`)
@@ -477,6 +846,11 @@ describe('coming back to a chat', () => {
     expect(older.pagination.returned).toBe(2)
     const ids = (p: { messages: Row[] }) => p.messages.map((r) => r.id).sort((a, b) => a - b)
     expect(ids(older).at(-1)).toBeLessThan(ids(newest)[0])
+    // Its newest message alone: how an open tells whether anything was saved since it read the chat (chats.ts missed).
+    const last = await api.get<{ messages: Row[] }>(
+      `/api/sessions/${stored}/messages?${q('default')}&order=latest&limit=1&include_compacted=true&inline_images=false`,
+    )
+    expect(last.messages.map((r) => r.id)).toEqual([ids(newest).at(-1)])
     expect([...older.messages, ...newest.messages].map((r) => r.content).sort()).toEqual(
       ['Reply 1', 'Reply 2', 'Reply 3', 'Turn 1 [[say: Reply 1]]', 'Turn 2 [[say: Reply 2]]', 'Turn 3 [[say: Reply 3]]'],
     )
@@ -492,13 +866,17 @@ describe('coming back to a chat', () => {
     await turn(socket, runtime, 'Fill it [[say: Full]] [[tokens: 230000]]')
     const done = await turn(socket, runtime, 'And now? [[say: Done]]')
     expect(done.payload?.text).toBe('Done')
-    // Hermes says it's summarizing while it does, and when it's done.
+    // Hermes says it's summarizing while it does, and when it's done. (A gateway Hermes summarizes a
+    // chat that's already full before the turn starts, and says nothing of it to the chat's viewers:
+    // the summary shows once the chat's read again.)
     const kinds = socket.events
       .slice(before)
       .filter((e) => e.session_id === runtime && e.type === 'status.update')
       .map((e) => (e.payload as { kind?: string }).kind)
-    expect(kinds).toContain('compacting')
-    expect(kinds.lastIndexOf('compacted')).toBeGreaterThan(kinds.indexOf('compacting'))
+    if (!GATEWAY) {
+      expect(kinds).toContain('compacting')
+      expect(kinds.lastIndexOf('compacted')).toBeGreaterThan(kinds.indexOf('compacting'))
+    }
 
     // Read the way the app reads it: every message is still there, the summary among them once.
     const path = `/api/sessions/${stored}/messages?${q('default')}&order=latest&limit=500&include_compacted=true`
@@ -537,7 +915,8 @@ describe('coming back to a chat', () => {
     await turn(socket, runtime, 'List me [[say: Listed]]')
     const { sessions } = await socket.request<{ sessions: Record<string, unknown>[] }>('session.list', { profile: 'default', limit: 50 })
     const row = sessions.find((s) => s.id === stored || s.resolved_id === stored)
-    expect(row).toMatchObject({ title: expect.any(String), started_at: expect.any(Number), message_count: 2, source: 'desktop' })
+    // (Where it was started from: no label in Murmur's lists either way, see sourceLabel.)
+    expect(row).toMatchObject({ title: expect.any(String), started_at: expect.any(Number), message_count: 2, source: GATEWAY ? 'local' : 'desktop' })
 
     const rest = await api.get(`/api/sessions?${q('default')}&limit=60&order=recent`)
     expect(rest.sessions.find((s: { id: string }) => s.id === stored)).toMatchObject({ last_active: expect.any(Number) })
@@ -667,18 +1046,56 @@ describe('changing a chat', () => {
     )
     await socket.until('the second try', () => socket.of(runtime).filter((e) => e.type === 'message.complete').length === 2 || undefined)
     const rows = await history(stored)
-    expect(rows.filter((r) => r.role === 'user')).toEqual([expect.objectContaining({ content: expect.stringContaining(`@image:${image.path}`) })])
-    const asked = (await modelRequests()).filter((r) => JSON.stringify(r.body.messages ?? '').includes('[[say: A dot]]'))
-    expect(JSON.stringify(asked.at(-1)!.body.messages.at(-1))).toContain(image.path)
+    const picture = GATEWAY
+      ? expect.stringMatching(new RegExp(`@image:\\S+${saved(image.path).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`))
+      : expect.stringContaining(`@image:${image.path}`)
+    expect(rows.filter((r) => r.role === 'user')).toEqual([expect.objectContaining({ content: picture })])
+    // The agent's own turn (not the chat being named, which is told only the words).
+    const asked = (await modelRequests()).filter((r) => r.body.tools?.length && JSON.stringify(r.body.messages ?? '').includes('[[say: A dot]]'))
+    expect(JSON.stringify(asked.at(-1)!.body.messages.at(-1))).toContain(saved(image.path))
+    if (!GATEWAY) return
+    // Where a gateway Hermes keeps it is where a picture read back from the chat is queued again from.
+    const kept = /@image:(\S+)/.exec(String(rows.find((r) => r.role === 'user')!.content))![1]
+    expect(await whenIdle(() => socket.request('image.attach', { session_id: runtime, path: kept }))).toMatchObject({ attached: true })
+    expect(await socket.request('image.detach', { session_id: runtime, path: kept })).toMatchObject({ detached: true })
   })
+
+  /**
+   * Where a picture sent from `path` is in the chat it went to: there, on any Hermes but one whose
+   * gateway keeps its chats, which keeps its own copy under the same name (1.0: documents/native-inputs).
+   */
+  const saved = (path: string) => (GATEWAY ? `/${path.split('/').pop()}` : path)
+
+  /** Undo as the app does it (src/state/chats.ts undo): by name, or on a gateway, back to before your last message. */
+  async function undo(runtime: string, stored: string) {
+    if (!GATEWAY) return whenIdle(() => socket.request<{ removed?: number }>('session.undo', { session_id: runtime }))
+    const row = (await history(stored)).findLast((r) => r.role === 'user')!.id
+    await whenIdle(() => socket.wire()!.rewind(runtime, row))
+    return { removed: 1 }
+  }
 
   it('undoes the last turn', async () => {
     const { runtime, stored } = await newChat(socket)
     await turn(socket, runtime, 'Keep [[say: Kept]]')
     await turn(socket, runtime, 'Drop [[say: Dropped]]')
-    const undone = await whenIdle(() => socket.request('session.undo', { session_id: runtime }))
+    const undone = await undo(runtime, stored)
     expect(undone.removed).toBeGreaterThan(0)
     expect((await history(stored)).map((r) => r.content)).toEqual(['Keep [[say: Kept]]', 'Kept'])
+  })
+
+  it('undoes a turn with a picture, and the picture goes with it', async () => {
+    const { runtime, stored } = await newChat(socket)
+    await turn(socket, runtime, 'Keep [[say: Kept]]')
+    const dot = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='
+    const image = await socket.request('image.attach_bytes', { session_id: runtime, content_base64: dot, filename: 'dot.png' })
+    await turn(socket, runtime, 'What is this? [[say: A dot]]')
+    expect((await history(stored)).some((r) => String(r.content).includes(saved(image.path)))).toBe(true)
+    await undo(runtime, stored)
+    expect((await history(stored)).map((r) => r.content)).toEqual(['Keep [[say: Kept]]', 'Kept'])
+    // And it isn't sent again with the next message.
+    await turn(socket, runtime, 'Next [[say: Next]]')
+    const asked = (await modelRequests()).filter((r) => r.body.tools?.length && JSON.stringify(r.body.messages ?? '').includes('Next [[say: Next]]'))
+    expect(JSON.stringify(asked.at(-1)!.body.messages)).not.toContain(saved(image.path))
   })
 
   it('reacts to the newest answer, and keeps the reaction on its row', async () => {
@@ -693,9 +1110,12 @@ describe('changing a chat', () => {
   it('branches a stored chat into a new one', async () => {
     const { runtime, stored } = await newChat(socket)
     await turn(socket, runtime, 'Fork me [[say: Forked]]')
-    const branch = await socket.request('session.branch_stored', { profile: 'default', parent_session_id: stored, source: 'desktop' })
-    expect(branch.stored_session_id).toEqual(expect.any(String))
-    expect((await history(branch.stored_session_id)).map((r) => r.content)).toContain('Forked')
+    // As continueHere copies it (src/state/chats.ts): by name, or on a gateway, through its own copying.
+    const copy = GATEWAY
+      ? (await socket.wire()!.branch(runtime, undefined)).branched_session_id!
+      : (await socket.request('session.branch_stored', { profile: 'default', parent_session_id: stored, source: 'desktop' })).stored_session_id
+    expect(copy).toEqual(expect.any(String))
+    expect((await history(copy)).map((r) => r.content)).toContain('Forked')
   })
 
   describe('carrying a chat on in a new one', () => {
@@ -756,7 +1176,10 @@ describe('changing a chat', () => {
       expect((await api.get(`/api/sessions/${first.id}?${q('default')}`)).title).toBeNull()
       const resumed = await socket.request('session.resume', { session_id: first.id, profile: 'default', source: 'desktop' })
       await turn(socket, resumed.session_id, 'A new direction [[say: Sure]]')
-      await socket.until('a name of its own', () => socket.of(resumed.session_id).find((e) => e.type === 'session.title') || undefined, 30_000)
+      // (Said in the chat's info on a gateway Hermes, as a title on the dashboard.)
+      const named = (e: { type: string; payload?: unknown }) =>
+        GATEWAY ? e.type === 'session.info' && !!(e.payload as { title?: unknown }).title : e.type === 'session.title'
+      await socket.until('a name of its own', () => socket.of(resumed.session_id).find(named) || undefined, 30_000)
       expect((await api.get(`/api/sessions/${first.id}?${q('default')}`)).title).toEqual(expect.any(String))
     })
 
@@ -767,7 +1190,7 @@ describe('changing a chat', () => {
 
     // Why it's done through export and import: Hermes's own copies leave the steps behind,
     // and the one that keeps them isn't on this socket. If any of these change, copyChat can use it.
-    it('Hermes’s own copies keep only what was said', async () => {
+    it.skipIf(GATEWAY)('Hermes’s own copies keep only what was said', async () => {
       const { runtime, stored } = await threeTurns()
       const cut = await socket.request('session.branch', { session_id: runtime, count: 4 })
       expect(shape(await history(cut.stored_session_id))).toEqual(['user', 'assistant', 'user', 'assistant'])
@@ -778,10 +1201,51 @@ describe('changing a chat', () => {
       expect(rows.map((r) => r.content)).toContain('Third')
     })
 
-    it('has no session.mutate on the dashboard’s socket', async () => {
+    it.skipIf(GATEWAY)('has no session.mutate on the dashboard’s socket', async () => {
       const { stored, reply } = await threeTurns()
       const refused = await socket.failure('session.mutate', { session_id: stored, request_id: `mutate-${stored}`, expected_revision: 0, expected_generation: 0, operation: 'branch', payload: { through_message_id: reply.id } })
       expect(refused.code).toBe(-32601)
+    })
+
+    it.runIf(GATEWAY)('is cut by Hermes itself on a gateway, keeping the chat’s own thinking, named after the chat it came from', async () => {
+      const { runtime, stored, rows, reply } = await threeTurns()
+      // Thinking harder in this chat alone.
+      await socket.request('config.set', { session_id: runtime, profile: 'default', key: 'reasoning', value: 'high' })
+      const title = String((await api.get(`/api/sessions/${stored}?${q('default')}`)).title)
+      const made = (await branchChat(socket.wire()!, runtime, reply.id, title))!
+      const copied = await history(made.id)
+      expect(shape(copied)).toEqual(['user', 'assistant', 'user', 'assistant+calls', 'tool', 'assistant'])
+      expect(copied.map((r) => r.timestamp)).toEqual(rows.slice(0, 6).map((r) => r.timestamp))
+      expect(JSON.parse((await api.get(`/api/sessions/${made.id}?${q('default')}`)).model_config)).toMatchObject({ _branched_from: stored })
+      const opened = await socket.request('session.resume', { session_id: made.id, profile: 'default', omit_messages: true })
+      expect(opened.info).toMatchObject({ reasoning_effort: 'high' })
+      // Murmur's name for it till its first message names it, as for a copy.
+      const stem = title.replace(/ #\d+$/, '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+      expect(await nameCopy(made.id, 'default', made.from)).toMatch(new RegExp(`^${stem} #\\d+$`))
+      // (A copy taken in through import starts at the agent's own: why it's cut this way here.)
+      const imported = await copyChat(stored, 'default', reply.id)
+      const other = await socket.request('session.resume', { session_id: imported.id, profile: 'default', omit_messages: true })
+      expect(other.info.reasoning_effort).not.toBe('high')
+      expect((await history(stored)).length).toBe(rows.length)
+    })
+
+    it.runIf(GATEWAY)('is left to a copy while a turn runs in the chat, and not cut at a row it doesn’t have', async () => {
+      const { runtime } = await threeTurns()
+      await expect(branchChat(socket.wire()!, runtime, 987_654_321, '')).rejects.toBeInstanceOf(ContinueError)
+      const before = socket.events.length
+      await socket.request('prompt.submit', { session_id: runtime, profile: 'default', text: 'Slowly [[slow: 300]] [[say: one two three four five six]]' })
+      await socket.until('the reply under way', () => socket.events.slice(before).find((e) => e.type === 'message.delta' && e.session_id === runtime), 60_000)
+      const last = (await history(runtime)).findLast((r) => r.role === 'assistant')!
+      expect(await branchChat(socket.wire()!, runtime, last.id, '')).toBeUndefined()
+      await socket.until('the reply', () => socket.events.slice(before).find((e) => e.type === 'message.complete' && e.session_id === runtime), 60_000)
+    })
+
+    it.runIf(GATEWAY)('the gateway’s own copy keeps the steps, cut at a reply', async () => {
+      const { runtime, rows, reply } = await threeTurns()
+      const made = await socket.wire()!.branch(runtime, undefined, reply.id)
+      const copied = await history(made.branched_session_id!)
+      expect(shape(copied)).toEqual(['user', 'assistant', 'user', 'assistant+calls', 'tool', 'assistant'])
+      expect(copied.map((r) => r.content)).toEqual(rows.slice(0, 6).map((r) => r.content))
     })
   })
 

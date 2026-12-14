@@ -21,7 +21,7 @@ import type { CatalogApp } from '@/state/apps'
 import { arrangeApps, readHostedAccounts, readHostedCatalog, reasonOf } from '@/state/hosted-apps'
 import { CONSENT_KEY, forgetHostedConsent, hostedConsent, recordHostedConsent } from '@/state/hosted-apps-consent'
 import { allowHostedApps, hideDesktopToolsets, HOSTED_TOOLSET } from '@/state/toolsets'
-import { agentName, api, connect, modelRequests, newChat, q, removeAgent, turn, type Socket } from './client'
+import { GATEWAY, agentName, api, connect, modelRequests, newChat, q, removeAgent, turn, type Socket } from './client'
 
 const run = promisify(execFile)
 const ACCOUNT = { type: 'account' }
@@ -287,14 +287,17 @@ describe('agents and apps through Nous', () => {
         result: { settled_by: 'continue' },
       })
 
+    // (A gateway Hermes knows no such chat at all; the dashboard's says it isn't that chat's card.)
     for (const error of [await connect('r-no-such-chat'), await respond('r-no-such-chat')]) {
       expect(error.code).toBe(4001)
-      expect(reasonOf(error)).toBe('NOT_OWNER')
+      expect(reasonOf(error)).toBe(GATEWAY ? 'not_found' : 'NOT_OWNER')
     }
-    // An agent kept from apps through Nous can't reach them from its chat either.
+    // An agent kept from apps through Nous can't reach them from its chat either. (A gateway Hermes
+    // asks for the chat's open card before anything else, gateway/session_connections.py: with none,
+    // that's its answer, and it never gets as far as the agent.)
     const off = await connect(chats.off)
-    expect(off.code).toBe(4031)
-    expect(reasonOf(off)).toBe('CONNECTORS_UNAVAILABLE')
+    expect(off.code).toBe(GATEWAY ? 4004 : 4031)
+    expect(reasonOf(off)).toBe(GATEWAY ? 'UNKNOWN_OPERATION' : 'CONNECTORS_UNAVAILABLE')
     // A chat's connect only makes a new link for a card that's open: it never starts one.
     const on = await connect(chats.on)
     expect(on.code).toBe(4004)

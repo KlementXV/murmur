@@ -4,11 +4,12 @@
 
 import { afterAll, beforeAll, describe, expect, inject, it } from 'vitest'
 import { at } from '@/hermes/at'
+import { setThinkingDefault } from '@/hermes/compat'
 import { startGateway, stopGateway } from '@/hermes/gateway'
 import { narrowsWindows } from '@/state/local-runtime'
 import { connectServer, disconnect, findServer, readModels, setMainModel, updateServer, type Service } from '@/state/models'
 import { MODEL_KEY, MODELS } from './fake-model'
-import { api, connect, modelRequests, newChat, turn, type Socket } from './client'
+import { UMBREL_IMAGE, api, connect, modelRequests, newChat, turn, type Socket } from './client'
 
 let socket: Socket
 const forHermes = inject('model').forHermes
@@ -167,9 +168,14 @@ describe('readiness', () => {
   it('reads and sets the thinking level', async () => {
     const before = await socket.request('config.get', { profile: 'default', key: 'reasoning' })
     expect(before.value).toEqual(expect.any(String))
-    await socket.request('config.set', { profile: 'default', key: 'reasoning', value: 'low', scope: 'global' })
+    // As the agent's model settings do: a gateway Hermes takes it only from a chat, so Murmur saves it.
+    await setThinkingDefault('default', 'low')
     expect((await socket.request('config.get', { profile: 'default', key: 'reasoning' })).value).toBe('low')
-    await socket.request('config.set', { profile: 'default', key: 'reasoning', value: before.value, scope: 'global' })
+    // And a chat started then thinks at it.
+    const { runtime } = await newChat(socket)
+    expect((await socket.request('config.get', { session_id: runtime, key: 'reasoning' })).value).toBe('low')
+    await setThinkingDefault('default', before.value)
+    expect((await socket.request('config.get', { profile: 'default', key: 'reasoning' })).value).toBe(before.value)
   })
 })
 
@@ -182,6 +188,6 @@ describe('models on this machine', () => {
   })
 
   it('says whether it starts them at the memory free now, as only Umbrel’s image does', async () => {
-    expect(await narrowsWindows(at(null))).toBe(/hermes-agent-umbrel/.test(inject('hermes').image))
+    expect(await narrowsWindows(at(null))).toBe(UMBREL_IMAGE)
   })
 })

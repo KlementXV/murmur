@@ -23,6 +23,7 @@ import { Bloom } from './bloom'
 import { ServerPanel } from './server-panel'
 import type { ModelServer, ServerModel } from './servers'
 import { STEP_COLUMN, StepHeader } from './step'
+import { haptic } from '@/lib/haptics'
 
 // "Connect a model": the one decision Murmur needs before it can think.
 // A few cards, one open at a time. The lead owns every async step and feeds
@@ -292,16 +293,18 @@ export function ConnectModel({
   if (embedded) return list
 
   return (
-    <main className={`relative flex min-h-dvh flex-col pb-[max(16px,env(safe-area-inset-bottom))] safe-top md:justify-center md:py-12 ${STEP_COLUMN}`}>
-      <StepHeader
-        animate
-        title="Connect a model"
-        body="Murmur needs a model to think with. You can change this anytime."
-        onSkip={onSkip}
-        className="pb-8 md:pt-0"
-      />
-      {list}
-    </main>
+    <div className="safe-x">
+      <main className={`relative flex min-h-dvh flex-col pb-[max(16px,env(safe-area-inset-bottom))] safe-top md:justify-center md:py-12 ${STEP_COLUMN}`}>
+        <StepHeader
+          animate
+          title="Connect a model"
+          body="Murmur needs a model to think with. You can change this anytime."
+          onSkip={onSkip}
+          className="pb-8 md:pt-0"
+        />
+        {list}
+      </main>
+    </div>
   )
 }
 
@@ -911,7 +914,10 @@ function ModelCard({
         type="button"
         role="radio"
         aria-checked={selected}
-        onClick={onSelect}
+        onClick={() => {
+          if (!selected) haptic('select')
+          onSelect()
+        }}
         className={cn(frame, 'pressable select-none focus-visible:-outline-offset-2 enabled:hover:bg-fill-2')}
         style={hue}
       >
@@ -1102,7 +1108,10 @@ function ApiKeyPanel({
             type="button"
             role="radio"
             aria-checked={s.id === service}
-            onClick={() => setService(s.id)}
+            onClick={() => {
+              if (s.id !== service) haptic('select')
+              setService(s.id)
+            }}
             className={cn(
               'pressable h-11 rounded-full px-4 text-subhead font-medium',
               s.id === service ? 'bg-ink text-bg' : 'bg-fill-2 text-ink-2 hover:text-ink',

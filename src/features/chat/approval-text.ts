@@ -49,6 +49,9 @@ const UNTRUSTED = /^MCP tool '([^']+)' on UNTRUSTED server '([^']+)'/
 // Hermes's card fill: "Fill payment card 'Visa •••• 4242' on https://www.bestbuy.com".
 const PAYMENT = /^Fill payment card '(.+)' on ([a-z][a-z0-9+.-]*:\/\/\S+)$/
 const SCHEME = /^[a-z][a-z0-9+.-]*:\/\//i
+// And its words about it, for a gateway Hermes, which sends no keys: a command can be worded like a
+// card fill, but what Hermes says of a command is its own (the check that caught it), never these.
+const CARD_FILL = /^The agent wants to enter your saved card details/
 // What Hermes says when a plugin asks without giving a reason.
 const NO_REASON = /^Plugin requires approval for (\S+)$/
 // Writes Hermes asks about, by their pattern key.
@@ -56,6 +59,11 @@ const WRITES: Record<string, string> = {
   ssh_config_write: 'edit SSH settings',
   protected_instruction_file: 'edit agent instructions',
 }
+// And by its words for them, for a Hermes whose gateway keeps its chats: it doesn't send the key.
+const WRITE_WORDS: [RegExp, string][] = [
+  [/^Write to SSH client config/, WRITES.ssh_config_write],
+  [/^Write to protected agent-instruction/, WRITES.protected_instruction_file],
+]
 // A stand-in, not a command: "<terminal> (plugin approval rule)", "<write to ~/.ssh/config>".
 const STAND_IN = /^<[^<>]+>(?: \([^()]*\))?$/
 // Each of these is for one call: Hermes doesn't remember a yes for later.
@@ -73,8 +81,11 @@ export function approvalText({
   call,
   payment,
 }: Request): ApprovalText {
-  // An email (the murmur-mail plugin): every send is its own yes, never "always".
-  const email = isSendApproval(patternKeys) ? readSendApproval(description) : null
+  // An email (the murmur-mail plugin): every send is its own yes, never "always". A Hermes whose
+  // gateway keeps its chats doesn't say which rule asked; then it's the plugin's stand-in for the
+  // call (never a command that could run) with the plugin's own description.
+  const email =
+    isSendApproval(patternKeys) || (!patternKeys.length && STAND_IN.test(command ?? '')) ? readSendApproval(description) : null
   if (email) {
     const to = peopleOf(email.to)
     return {
@@ -96,7 +107,9 @@ export function approvalText({
       tool,
     }
   }
-  const card = patternKeys.includes('mcp_elicitation') ? cardPayment(command, payment) : undefined
+  const card = patternKeys.includes('mcp_elicitation') || (!patternKeys.length && CARD_FILL.test(description ?? ''))
+    ? cardPayment(command, payment)
+    : undefined
   if (card) {
     return {
       title: `${who} wants to pay with your card`,
@@ -110,7 +123,9 @@ export function approvalText({
     return { title: `${who} needs your OK`, command: command || description, prose: true, choices: ONCE }
   }
   const asked = choices?.length ? choices : (['once', 'always', 'deny'] as ApprovalChoice[])
-  const write = patternKeys.map((key) => WRITES[key]).find(Boolean)
+  const write = patternKeys.length
+    ? patternKeys.map((key) => WRITES[key]).find(Boolean)
+    : WRITE_WORDS.find(([said]) => said.test(description ?? ''))?.[1]
   if (write) {
     return { title: `${who} wants to ${write}`, command: /^<write to (.+)>$/.exec(command ?? '')?.[1], choices: asked }
   }

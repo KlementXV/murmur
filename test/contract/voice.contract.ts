@@ -5,6 +5,8 @@
 // warm-up leases, the live voice on an OpenAI key (Hermes's GPT-Live route)
 // and on a ChatGPT plan (the image's murmur-voice plugin), and spoken turns
 // (voice_turn on the live-voice surface) being saved as plain chat messages.
+// Speech on the Umbrel and the ChatGPT voice are Umbrel's image's: against
+// Hermes's own (the nightly run), their tests are skipped.
 
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
@@ -13,7 +15,7 @@ import { startGateway, stopGateway } from '@/hermes/gateway'
 import { signOutChatGPT } from '@/state/models'
 import { LANGUAGES, checkVoiceKey, chooseVoice, readVoice, removeVoiceKey, sampleVoice, voiceSetupError } from '@/features/talk/voice-setup'
 import { liveStatus } from '@/features/talk/live'
-import { agentName, api, connect, newChat, q, removeAgent, type Socket } from './client'
+import { UMBREL_IMAGE, agentName, api, connect, newChat, q, removeAgent, type Socket } from './client'
 
 let socket: Socket
 const agent = agentName('voice')
@@ -145,14 +147,19 @@ describe('signing out of ChatGPT', () => {
     await inHermes(`cat > /opt/data/auth.json <<'E'\n${JSON.stringify(store)}\nE`)
   }
 
+  // An agent's sign-in as Hermes's own list of them has it, and as Talk sees it: through the ChatGPT voice, which
+  // only Umbrel's image has.
+  const signedIn = async (profile: string) => {
+    const { providers } = await api.get<{ providers: { id: string; status: { logged_in?: boolean } }[] }>(`/api/providers/oauth?${q(profile)}`)
+    return { hermes: !!providers.find((x) => x.id === 'openai-codex')?.status.logged_in, talk: await liveStatus(profile) }
+  }
+
   it('ends the sign-in agents share, from any agent', async () => {
     await signIn()
-    expect(await liveStatus(agent)).toBe('ready')
-    expect(await liveStatus('default')).toBe('ready')
+    for (const who of [agent, 'default']) expect(await signedIn(who), who).toEqual({ hermes: true, talk: UMBREL_IMAGE ? 'ready' : 'unsupported' })
 
     await signOutChatGPT(agent)
-    expect(await liveStatus(agent)).toBe('sign-in')
-    expect(await liveStatus('default')).toBe('sign-in')
+    for (const who of [agent, 'default']) expect(await signedIn(who), who).toEqual({ hermes: false, talk: UMBREL_IMAGE ? 'sign-in' : 'unsupported' })
     expect(await inHermes('cat /opt/data/auth.json')).not.toContain('openai-codex')
   })
 
@@ -162,13 +169,25 @@ describe('signing out of ChatGPT', () => {
 })
 
 describe('ElevenLabs on this image', () => {
-  it('reaches ElevenLabs, rather than stopping for a package the image doesn’t have', async () => {
+  /** What Hermes says when it's asked to speak with ElevenLabs, with a key ElevenLabs will turn down. */
+  const speak = async () => {
     await api.put(`/api/env?${p}`, { key: 'ELEVENLABS_API_KEY', value: `sk_${'0'.repeat(48)}` })
     await api.put(`/api/tools/toolsets/tts/provider?${p}`, { provider: 'ElevenLabs' })
     const res = await api.call('POST', `/api/audio/speak?${p}`, { text: 'Hello.' })
     await api.call('DELETE', `/api/env?${p}`, { key: 'ELEVENLABS_API_KEY' })
     await api.put(`/api/tools/toolsets/tts/provider?${p}`, { provider: 'Microsoft Edge TTS' })
-    expect(JSON.stringify(res)).not.toMatch(/not installed/)
+    return JSON.stringify(res)
+  }
+
+  it.runIf(UMBREL_IMAGE)('reaches ElevenLabs, rather than stopping for a package the image doesn’t have', async () => {
+    expect(await speak()).not.toMatch(/not installed/)
+  }, 60_000)
+
+  // Hermes's own image leaves ElevenLabs's SDK out and fetches it the first time it's needed. From 1.0 this suite turns
+  // that off (harness.ts), as it is on a Hermes whose owner turned it off: then Murmur says plainly it can't be used yet.
+  it.skipIf(UMBREL_IMAGE)('reaches ElevenLabs, or says plainly that this Hermes can’t use it yet', async () => {
+    const said = await speak()
+    if (/not installed/.test(said)) expect(voiceSetupError(new Error(said), true)).toBe('This Hermes can’t use ElevenLabs yet')
   }, 60_000)
 })
 
@@ -186,11 +205,12 @@ describe('voice settings', () => {
       stt: 'Local Whisper',
       tts: 'Microsoft Edge TTS',
       keys: { openai: false, elevenlabs: false },
-      chatgpt: 'sign-in',
+      // Hermes's own image has no ChatGPT voice, and Murmur doesn't offer one there.
+      chatgpt: UMBREL_IMAGE ? 'sign-in' : 'unsupported',
     })
   })
 
-  it('switches an agent to its own Umbrel, in a language', async () => {
+  it.runIf(UMBREL_IMAGE)('switches an agent to its own Umbrel, in a language', async () => {
     const spanish = LANGUAGES.find((l) => l.id === 'es')!
     // (Spanish has no pair of models to download: Whisper and Piper talk. local-voice.contract.ts has the rest.)
     await chooseVoice(agent, 'local', { language: spanish })
@@ -202,7 +222,7 @@ describe('voice settings', () => {
     expect(config.stt.language).toBe('es')
   })
 
-  it('speaks and hears on the Umbrel itself, with nothing to install', async () => {
+  it.runIf(UMBREL_IMAGE)('speaks and hears on the Umbrel itself, with nothing to install', async () => {
     await chooseVoice(agent, 'local', { language: LANGUAGES.find((l) => l.id === 'es') })
     // The first time, the Whisper model and the Piper voice download (about 210 MB).
     for (const side of ['stt', 'tts']) {
@@ -213,7 +233,9 @@ describe('voice settings', () => {
     expect(said.data_url).toMatch(/^data:audio\//)
     const mime = said.data_url!.slice(5, said.data_url!.indexOf(';'))
     const heard = await api.post<{ transcript?: string }>(`/api/audio/transcribe?${p}`, { data_url: said.data_url, mime_type: mime })
-    expect(heard.transcript).toMatch(/buen[oa]s d[ií]as/i)
+    // On some of CI's machines Whisper's base model hears “Buenos 10” here, and once “el calendario Dolly”
+    // (2026-11-10 on Hermes 0.23, 2026-12-09 on 1.0; right again on a rerun): what every machine hears is the proof.
+    expect(heard.transcript).toMatch(/qu[eé] hay en el calendario/i)
     // A cough, or the TV: nothing to send, and no error.
     const quiet = await api.post<{ transcript?: string }>(`/api/audio/transcribe?${p}`, { data_url: silence(), mime_type: 'audio/wav' })
     expect(quiet.transcript ?? '').toBe('')
@@ -244,7 +266,7 @@ describe('voice settings', () => {
     expect(call.status).toBe(503)
   })
 
-  it('offers the ChatGPT plan, and says when the agent isn’t signed in with ChatGPT', async () => {
+  it.runIf(UMBREL_IMAGE)('offers the ChatGPT plan, and says when the agent isn’t signed in with ChatGPT', async () => {
     expect(await liveStatus(agent)).toBe('sign-in')
     const offer = 'v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n'
     expect((await api.call('POST', `/api/plugins/murmur-voice/chatgpt/call?${p}`, { sdp: offer })).status).toBe(409)

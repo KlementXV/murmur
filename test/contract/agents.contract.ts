@@ -2,18 +2,41 @@
 // Murmur's own createAgent, updateAgent, fetchAgentChats and deleteAgent run
 // here against Hermes, and the fields they rely on are checked on the wire.
 
-import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
+import { afterAll, beforeAll, describe, expect, inject, it } from 'vitest'
 import { startGateway, stopGateway } from '@/hermes/gateway'
 import { listProfiles } from '@/hermes/compat'
-import { composeSoul, createAgent, deleteAgent, fetchAgentChats, fetchSoul, readSoul, toAgent, updateAgent, type Profile } from '@/state/agents'
+import { composeSoul, createAgent, deleteAgent, fetchAgentChats, fetchSoul, placeLastChats, readSoul, sourceLabel, toAgent, updateAgent, type Profile } from '@/state/agents'
 import { updateChat } from '@/state/chats'
-import { api, connect, newChat, removeAgent, sleep, turn, type Socket } from './client'
+import { GATEWAY, api, connect, newChat, removeAgent, sleep, turn, type Socket } from './client'
 
 let socket: Socket
 let id: string
 const name = `Contract Scout ${Date.now().toString(36)}`
 
 const profile = async (agent: string) => (await listProfiles<Profile>({ include_sessions: true })).find((p) => p.name === agent)!
+
+/** What the Hermes Agent dashboard's Chat page runs each time it's opened (hermes_cli/web_server_chat.py), left after a few seconds. */
+const DASHBOARD_CHAT = `
+import os, pty, select, signal, sys, time
+from hermes_cli.web_server_chat import _resolve_chat_argv
+argv, cwd, env = _resolve_chat_argv(profile=sys.argv[1])
+pid, fd = pty.fork()
+if pid == 0:
+    os.chdir(cwd or '/opt/hermes')
+    os.execvpe(argv[0], argv, env)
+end = time.time() + 10
+while time.time() < end:
+    if select.select([fd], [], [], 0.5)[0]:
+        try:
+            os.read(fd, 65536)
+        except OSError:
+            break
+os.kill(pid, signal.SIGTERM)
+`
+const openDashboardChat = (agent: string) =>
+  promisify(execFile)('docker', ['exec', '-u', 'hermes', '-w', '/opt/hermes', inject('hermes').container, 'python', '-c', DASHBOARD_CHAT, agent])
 
 beforeAll(async () => {
   startGateway()
@@ -64,7 +87,22 @@ describe('an agent', () => {
 
     // The chat list previews how a chat began; Home, what was said last.
     const chats = await fetchAgentChats(id)
-    expect(chats[0]).toMatchObject({ id: stored, preview: 'Plan the trip [[say: Packed]]', messageCount: 2, source: 'desktop' })
+    // (Kept as Murmur's own: from a desktop app, or a gateway Hermes's local chat. Neither says "via" anything.)
+    expect(chats[0]).toMatchObject({ id: stored, preview: 'Plan the trip [[say: Packed]]', messageCount: 2, source: GATEWAY ? 'local' : 'desktop' })
+    expect(sourceLabel(chats[0].source)).toBeUndefined()
+  })
+
+  it('shows a reply that came in after you looked as new on Home', async () => {
+    const { runtime, stored } = await newChat(socket, id)
+    const looked = Date.now()
+    // About five seconds of reply after the turn begins.
+    await turn(socket, runtime, 'Take your time [[slow: 400]] [[say: one two three four five six seven eight nine ten eleven twelve]]', id)
+    await sleep(500)
+
+    const { lastChat } = toAgent(await profile(id))
+    expect(lastChat).toMatchObject({ id: stored })
+    // It moved when the reply landed, well after the look (Murmur's unread mark gives a look two seconds' slack, src/state/seen.ts).
+    expect(lastChat!.at).toBeGreaterThan(looked + 3000)
   })
 
   it('keeps its chats in the list however often a routine of its runs', async () => {
@@ -74,11 +112,34 @@ describe('an agent', () => {
     // Up to Hermes 0.22.2 two runs that start in the same second share one chat.
     await api.post(`/api/cron/jobs/${job.id}/trigger?profile=${id}`)
     await sleep(1100)
-    await api.post(`/api/cron/jobs/${job.id}/trigger?profile=${id}`)
+    // Hermes 1.0 turns a run away while the one before is still going (409): then once it's done.
+    for (const until = Date.now() + 60_000; ; await sleep(1000)) {
+      const again = await api.call('POST', `/api/cron/jobs/${job.id}/trigger?profile=${id}`)
+      if (again.status !== 409 || Date.now() > until) {
+        if (again.status < 200 || again.status > 299) throw new Error(`The second run: ${again.status} ${JSON.stringify(again.body)}`)
+        break
+      }
+    }
 
     // Both runs are newer than the chat, and the list has room for one row.
     expect((await fetchAgentChats(id, 1)).map((c) => c.id)).toEqual([stored])
     await api.delete(`/api/cron/jobs/${job.id}?profile=${id}`)
+  })
+
+  it('shows the newest chat something was said in on Home, past one opened and left empty', async () => {
+    const { runtime, stored } = await newChat(socket, id)
+    await turn(socket, runtime, 'Book a table [[say: Booked]]', id)
+    await sleep(1100)
+    await openDashboardChat(id)
+
+    const row = await profile(id)
+    // Hermes names the chat it left as the newest.
+    expect(row.last_session).toMatchObject({ message_count: 0 })
+    const blank = row.last_session!.id
+    expect(blank).not.toBe(stored)
+    const [placed] = await placeLastChats([row])
+    expect(toAgent(placed).lastChat).toMatchObject({ id: stored })
+    expect((await fetchAgentChats(id)).some((c) => c.id === blank)).toBe(false)
   })
 
   it('leaves a chat that is pinned and archived out of the list', async () => {

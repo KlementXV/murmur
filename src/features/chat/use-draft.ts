@@ -37,6 +37,20 @@ export const newChatDraft = (agentId: string) => `${agentId}${NEW}`
 /** Where a group keeps what's typed into it. */
 export const groupDraft = (groupId: string) => `${GROUP}${groupId}`
 
+/** A blank chat that's become a stored one keeps what was typed in it meanwhile (and the passages it answers). */
+export function carryDraft(from: string, to: string) {
+  try {
+    for (const prefix of [PREFIX, QUOTES, QUOTE]) {
+      const kept = localStorage.getItem(stored(from, prefix))
+      if (kept === null) continue
+      localStorage.setItem(stored(to, prefix), kept)
+      localStorage.removeItem(stored(from, prefix))
+    }
+  } catch {
+    /* storage unavailable: nothing was kept to carry */
+  }
+}
+
 // The boxes on screen now, by key, so text put in from elsewhere shows at once.
 const showing = new Map<string, Set<(text: string) => void>>()
 
@@ -153,6 +167,12 @@ export function useAutoGrow(ref: RefObject<HTMLTextAreaElement | null>, text: st
       el.style.overflowY = content > max ? 'auto' : 'hidden'
     }
     fit()
-    return () => cancelAnimationFrame(frame)
+    // The same words take other lines when the window changes width, or the device's text a size
+    // (which the iPhone app says the same way: docs/IOS.md).
+    window.addEventListener('resize', fit)
+    return () => {
+      cancelAnimationFrame(frame)
+      window.removeEventListener('resize', fit)
+    }
   }, [ref, text])
 }

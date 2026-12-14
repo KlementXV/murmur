@@ -19,6 +19,7 @@ import {
   approveInGroup,
   deleteGroup,
   newGroupChat,
+  NewChatProblem,
   renameGroup,
   retryGroup,
   sendToGroup,
@@ -28,13 +29,17 @@ import {
 } from '@/state/groups'
 import { passGroupPlace } from '@/state/sections'
 import { GROUP_LIMITS, useGroupTakesFiles } from '@/state/group-files'
+import { useGroupArrivals } from '@/features/chat/arrivals'
 
 // A group chat: like talking to one agent, except several take turns.
 
 const HUE = 278
 
 export function GroupScreen({ groupId }: { groupId: string }) {
-  const { group, items, loaded, missing, working, stopping, active } = useGroup(groupId)
+  const view = useGroup(groupId)
+  const { group, items, loaded, missing, working, stopping, active } = view
+  // The round ending, or an agent asking, is felt while you're here.
+  useGroupArrivals(groupId, view)
   const wide = useIsWide()
   const fine = useFinePointer()
   const [, navigate] = useLocation()
@@ -62,6 +67,14 @@ export function GroupScreen({ groupId }: { groupId: string }) {
   if (missing) return <Gone />
 
   const members = group?.members ?? []
+  // Its @names are its members, a guest from another server as much as one of yours.
+  const mentions = members.map((m) => ({
+    id: m.guest ? m.key : m.profile,
+    handle: m.handle,
+    name: m.name,
+    hue: m.hue,
+    still: m.guest,
+  }))
   // While you type, whoever you're addressing looks down to listen.
   const listening =
     draft.typing && !working ? (draft.mentioned.length ? draft.mentioned : members.map((m) => m.id)) : []
@@ -70,8 +83,9 @@ export function GroupScreen({ groupId }: { groupId: string }) {
     try {
       const next = await newGroupChat(groupId)
       if (next !== groupId) navigate(`/group/${next}`)
-    } catch {
-      toast.error('Couldn’t start a new chat. Try again.')
+    } catch (error) {
+      if (error instanceof NewChatProblem) toast(error.message)
+      else toast.error('Couldn’t start a new chat. Try again.')
     }
   }
 
@@ -80,7 +94,7 @@ export function GroupScreen({ groupId }: { groupId: string }) {
       <div
         ref={root}
         // The keyboard takes its share of the screen, as in a one-to-one chat.
-        className="hue-scope relative h-dvh overflow-hidden bg-bg keyboard:h-[calc(100dvh-var(--keyboard))]"
+        className="hue-scope relative h-dvh overflow-hidden bg-bg safe-x keyboard:h-[calc(100dvh-var(--keyboard))]"
         style={{ '--hue': HUE } as CSSProperties}
       >
         <Wash hues={members.map((m) => m.hue)} />
@@ -110,6 +124,7 @@ export function GroupScreen({ groupId }: { groupId: string }) {
           busy={working && Boolean(active)}
           agent={active?.member}
           media={media}
+          mentions={mentions}
           emptyState={
             loaded && group ? (
               <GroupEmpty group={group} listening={listening} mentioned={draft.mentioned} onStart={send} />
@@ -258,7 +273,7 @@ function GroupSkeleton({ hues }: { hues: number[] }) {
 function Gone() {
   const [, navigate] = useLocation()
   return (
-    <div className="grid h-dvh place-items-center bg-bg">
+    <div className="grid h-dvh place-items-center bg-bg safe-x">
       <div role="alert" className="flex animate-rise flex-col items-center px-8 text-center">
         <BuddyStack hues={[HUE, 28]} seeds={['gone-a', 'gone-b']} states={['offline', 'offline']} size={72} />
         <h1 className="mt-5 text-title font-semibold tracking-[-0.02em] text-balance">This group isn’t here anymore</h1>

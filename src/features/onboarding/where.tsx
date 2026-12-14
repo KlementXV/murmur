@@ -131,7 +131,7 @@ export function WhereStep({
     }
     if (result.ok) {
       setDone(true)
-      haptic('tick')
+      haptic('success')
       // The card's buddies hop for joy; then the step leaves.
       setTimeout(() => onChosen(result, { lead: shown }), reduced ? 400 : 700)
       return 'ok'
@@ -156,6 +156,10 @@ export function WhereStep({
       return 'error'
     }
     if (c.status === 'needs-login') {
+      if (c.mode === 'token' && c.error) {
+        setPatch({ accessError: c.error })
+        return 'error'
+      }
       setPatch({ needsSignIn: true, ...(c.signIns && { signIns: c.signIns }) })
       return 'needs-login'
     }
@@ -276,52 +280,54 @@ export function WhereStep({
   }
 
   return (
-    <main
-      className={`relative flex min-h-dvh flex-col safe-top md:justify-center md:py-12 ${STEP_COLUMN}`}
-      style={{ '--hue': HUE } as CSSProperties}
-    >
-      <StepHeader
-        animate
-        focus
-        live
-        title="Where should your agents live?"
-        body={
-          <AnimatePresence mode="popLayout" initial={false}>
-            <motion.span
-              key={looking ? 'looking' : failed ? 'failed' : 'answer'}
-              className="inline-block"
+    <div className="safe-x">
+      <main
+        className={`relative flex min-h-dvh flex-col safe-top md:justify-center md:py-12 ${STEP_COLUMN}`}
+        style={{ '--hue': HUE } as CSSProperties}
+      >
+        <StepHeader
+          animate
+          focus
+          live
+          title="Where should your agents live?"
+          body={
+            <AnimatePresence mode="popLayout" initial={false}>
+              <motion.span
+                key={looking ? 'looking' : failed ? 'failed' : 'answer'}
+                className="inline-block"
+                initial={{ opacity: 0 }}
+                animate={{ opacity: 1 }}
+                exit={{ opacity: 0 }}
+                transition={{ duration: 0.15 }}
+              >
+                {body}
+              </motion.span>
+            </AnimatePresence>
+          }
+          className="pb-8 md:pt-0"
+        />
+        <div className="space-y-3">{options}</div>
+        <div className="mt-auto flex flex-col items-center pt-6 pb-[max(24px,env(safe-area-inset-bottom))] md:mt-0 md:pt-6 md:pb-0">
+          {link && (
+            <motion.div
               initial={{ opacity: 0 }}
               animate={{ opacity: 1 }}
-              exit={{ opacity: 0 }}
-              transition={{ duration: 0.15 }}
+              transition={{ duration: 0.3, delay: reduced ? 0 : 0.26 }}
             >
-              {body}
-            </motion.span>
-          </AnimatePresence>
-        }
-        className="pb-8 md:pt-0"
-      />
-      <div className="space-y-3">{options}</div>
-      <div className="mt-auto flex flex-col items-center pt-6 pb-[max(24px,env(safe-area-inset-bottom))] md:mt-0 md:pt-6 md:pb-0">
-        {link && (
+              {link}
+            </motion.div>
+          )}
           <motion.div
+            className="mt-3 md:mt-8"
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
             transition={{ duration: 0.3, delay: reduced ? 0 : 0.26 }}
           >
-            {link}
+            <ByUmbrel />
           </motion.div>
-        )}
-        <motion.div
-          className="mt-3 md:mt-8"
-          initial={{ opacity: 0 }}
-          animate={{ opacity: 1 }}
-          transition={{ duration: 0.3, delay: reduced ? 0 : 0.26 }}
-        >
-          <ByUmbrel />
-        </motion.div>
-      </div>
-    </main>
+        </div>
+      </main>
+    </div>
   )
 }
 
@@ -358,13 +364,15 @@ function FoundCard({
   const agents = orderedAgents(f)
   const total = Math.max(f.agentCount ?? 0, agents.length)
   const badge = recommended(f)
-  const state: 'ready' | 'outdated' | 'signin' | 'away' = f.away
+  const state = f.away
     ? 'away'
     : f.outdated
       ? 'outdated'
-      : f.needsSignIn
-        ? 'signin'
-        : 'ready'
+      : f.accessError
+        ? 'private'
+        : f.needsSignIn
+          ? 'signin'
+          : 'ready'
   // Away after needing an update: it's updating, and Murmur is waiting for it.
   const updating = state === 'away' && !!f.outdated
 
@@ -452,9 +460,11 @@ function FoundCard({
                   ? 'Not answering'
                   : state === 'outdated'
                     ? 'Needs an update'
-                    : ssoOnly(f.signIns)
-                      ? 'Signs in with SSO'
-                      : 'Needs a password'}
+                    : state === 'private'
+                      ? 'Private dashboard'
+                      : ssoOnly(f.signIns)
+                        ? 'Signs in with SSO'
+                        : 'Needs a password'}
             </motion.span>
           ) : null}
         </AnimatePresence>
@@ -496,10 +506,10 @@ function FoundCard({
               : `Waiting for ${f.where === 'umbrel' ? 'Hermes Agent' : 'it'} to come back…`}
           </span>
         </motion.p>
-      ) : state === 'outdated' ? (
+      ) : state === 'outdated' || state === 'private' ? (
         <div className="mt-5">
           <div className="rounded-xl bg-fill-1 px-4 py-3.5 text-subhead text-pretty text-ink-2">
-            {f.where === 'umbrel' ? (
+            {state === 'private' ? f.accessError : f.where === 'umbrel' ? (
               <>
                 Open the <span className="font-medium text-ink">App Store</span> on your Umbrel, find{' '}
                 <span className="font-medium text-ink">Hermes Agent</span> and tap{' '}
@@ -520,7 +530,7 @@ function FoundCard({
             Check again
           </Button>
           <Note>
-            {stillOld
+            {state === 'outdated' && stillOld
               ? `Still Hermes ${f.version ?? 'the older version'}. Updates can take a few minutes to finish.`
               : undefined}
           </Note>

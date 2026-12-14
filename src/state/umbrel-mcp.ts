@@ -18,12 +18,13 @@
 import { useEffect, useMemo } from 'react'
 import { useQueries, useQuery, useQueryClient } from '@tanstack/react-query'
 import { api, HermesError } from '@/hermes/rest'
-import { rpc } from '@/hermes/gateway'
 import { byHermes, firstHermes, hermesOf, isMain, mainFor, mainOn, scoped } from '@/hermes/instance'
 import { safariLink, umbrelApp } from '@/lib/device'
+import { home } from '@/lib/native'
 import { rememberedSet, upkeep } from '@/lib/upkeep'
 import { useHermesIds, useServer } from '@/state/connection'
 import { umbrelContextOf } from './umbrel-context'
+import { reloadAgents } from './apps'
 
 /** The main agent of the Hermes these agents live on (the first Hermes's, with none to go by). */
 const mainOf = (ids: readonly string[]) => (ids.length ? mainFor(ids[0]) : mainOn(firstHermes()))
@@ -79,11 +80,12 @@ export type UmbrelPlace = {
 /**
  * The Umbrel a Hermes runs on, from Murmur's address for it. A container's
  * name (an underscore, which no real host name has) is Hermes beside Murmur,
- * on the Umbrel this page came from. Any other address means Murmur runs
+ * on the Umbrel this page came from (`home`: in the iPhone app, the Umbrel
+ * the person's Murmur is on). Any other address means Murmur runs
  * somewhere else (the desktop app, or Murmur on its own) and reaches that
  * Umbrel over the network, where umbrelOS answers on the same host.
  */
-export function umbrelOf(hermesUrl: string | undefined, page: Pick<Location, 'protocol' | 'hostname'> = location): UmbrelPlace {
+export function umbrelOf(hermesUrl: string | undefined, page: Pick<Location, 'protocol' | 'hostname'> = home()): UmbrelPlace {
   let url: URL | null = null
   try {
     url = hermesUrl ? new URL(hermesUrl) : null
@@ -119,7 +121,7 @@ type CardSource = {
  */
 export function umbrelLinkOrigin(
   { server, onUmbrel, hermesUrl, other }: CardSource,
-  page: Pick<Location, 'protocol' | 'hostname'> = location,
+  page: Pick<Location, 'protocol' | 'hostname'> = home(),
 ): string | null {
   if (other) return other.origin
   // (Another Umbrel's server has an underscore in its name: "umbrel_office".)
@@ -279,9 +281,10 @@ type ServersConfig = { mcp_servers?: Record<string, { trust?: unknown } | undefi
 /**
  * Agents use the Umbrel without asking first. Hermes's only way to ask is
  * marking the server 'trust: untrusted', and then it asks before every call
- * that isn't read-only, each on its own with no "always": a tap for every key
- * an agent presses with umbrelOS's control_machine. Murmur 0.5.1 to 0.7 set
- * that mark; this takes it off, once per agent, so one set on purpose stays.
+ * that isn't read-only (from 1.0, every call), each on its own with no
+ * "always": a tap for every key an agent presses with umbrelOS's
+ * control_machine. Murmur 0.5.1 to 0.7 set that mark; this takes it off, once
+ * per agent, so one set on purpose stays.
  */
 export async function stopAskingFirst(profile: string) {
   const config = await api.get<ServersConfig>(`/api/config?${q(profile)}&include_defaults=false`)
@@ -303,8 +306,8 @@ async function remove(profile: string, name = UMBREL_SERVER) {
   await api.delete(`/api/env?${q(profile)}`, { key: envKeyOf(name), profile }).catch(() => {})
 }
 
-/** Running chats pick up the change now rather than on their next start. On the Hermes these agents live on. */
-const reload = (ids: readonly string[]) => rpc('reload.mcp', { confirm: true }, undefined, hermesOf(mainOf(ids))).catch(() => {})
+/** Running chats pick up the change now rather than on their next start. */
+const reload = (ids: readonly string[]) => reloadAgents(ids.length ? ids : [mainOf(ids)])
 
 export class UmbrelKeyError extends Error {}
 /** Hermes couldn't reach the Umbrel at all: the address, not the key. */

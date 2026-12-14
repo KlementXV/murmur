@@ -35,9 +35,9 @@ import {
   type Health,
 } from '@/state/apps'
 import { AppIcon, appName } from './app-icon'
-import { AppHeader, Heading, Pair, RowStatus, ease, pop } from './parts'
+import { AppHeader, FINISH_THERE, Heading, Pair, RowStatus, SIGN_IN_OPENS, ease, pop } from './parts'
 
-// Apps Hermes connects itself, from its own catalog (state/apps.ts): each is
+// Apps Hermes connects itself, from Murmur's catalog (state/apps-catalog.ts): each is
 // per agent, signed into in a new tab, and can be shared to the other agents
 // from here in a tap (each signs in on its own).
 
@@ -193,6 +193,11 @@ function Connecting({
     if (done && !landed.current) haptic('success')
     landed.current = done
   }, [done])
+  // The moment it didn't.
+  const failed = phase === 'failed'
+  useEffect(() => {
+    if (failed) haptic('warning')
+  }, [failed])
 
   return (
     <div className="pb-1">
@@ -208,7 +213,7 @@ function Connecting({
           {phase === 'adding' && (
             <>
               <Heading title={`Adding ${label}`}>
-                {app?.auth_type === 'oauth' && !connection.token ? 'Its sign-in opens in a new tab.' : 'One moment.'}
+                {app?.auth_type === 'oauth' && !connection.token ? SIGN_IN_OPENS : 'One moment.'}
               </Heading>
               <div className="mt-7 grid place-items-center">
                 <Spinner />
@@ -220,7 +225,7 @@ function Connecting({
               <Heading title={`Sign in to ${label}`}>
                 {phase === 'blocked'
                   ? `Then ${agent.name} can use it.`
-                  : `Finish in the new tab, and ${agent.name} can use it.`}
+                  : `${FINISH_THERE}, and ${agent.name} can use it.`}
               </Heading>
               <div className="mt-7 grid gap-2">
                 <Button

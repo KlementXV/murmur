@@ -12,7 +12,7 @@ import { startGateway, stopGateway } from '@/hermes/gateway'
 import { composeSoul, createAgent } from '@/state/agents'
 import { approvalText } from '@/features/chat/approval-text'
 import { readVault, readVaultList, vaultActions } from '@/state/vault'
-import { api, connect, newChat, removeAgent, turn, type Socket } from './client'
+import { GATEWAY, UMBREL_IMAGE, api, connect, newChat, removeAgent, turn, type Socket } from './client'
 import { toolsTag } from './fake-model'
 
 const run = promisify(execFile)
@@ -170,28 +170,37 @@ describe('the agent’s browser', () => {
     expect(typed(socket, runtime)[0]).toBe('6,14')
     // Name, number, MM/YY and the code. (Read back as lengths: Hermes blanks out any secret the browser echoes.)
     expect(typed(socket, runtime)[1]).toBe('3,16,5,3')
-    expect(socket.requests.find((r) => r.method === 'approval')?.params).toMatchObject({ pattern_keys: ['mcp_elicitation'] })
+    const asked = socket.requests.find((r) => r.method === 'approval')!.params as Record<string, string>
+    // A gateway Hermes doesn't say which rule asked: the card knows a card fill by Hermes's words for it.
+    if (GATEWAY) expect(approvalText({ command: asked.command, description: asked.description }).payment).toMatchObject({ card: 'Visa •••• 4242' })
+    else expect(asked).toMatchObject({ pattern_keys: ['mcp_elicitation'] })
     cardFilled = true
   })
 
   // Hermes keeps a filled card's values, down to its month "12" and the name "Ada", to scrub them from what the
-  // browser hands the model. Until hermes-agent#149596 is fixed it scrubs every export with them too, and the image's
-  // patch for it gives redact_sensitive_text a vault_values keyword. Look for Hermes's own fix here once it has one.
-  const exportsAsItIs = async () => {
-    const check = 'import inspect\nfrom agent.redact import redact_sensitive_text\nprint("vault_values" in inspect.signature(redact_sensitive_text).parameters)'
-    return (await inHermes('python', '-c', check)).stdout.trim() === 'True'
-  }
-
-  it('exports an agent as it is after its browser filled a card', async ({ skip }) => {
-    if (!cardFilled || !(await exportsAsItIs())) return skip()
-    const look = JSON.stringify({ name: 'Ada', hue: 120 })
+  // browser hands the model, and until hermes-agent#149596 is fixed it scrubs every export with them too. Umbrel's
+  // image patches that. On Hermes's own, the nightly run watches for Hermes's fix, so the patch can go. A gateway
+  // Hermes fills the card in its gateway and exports from its dashboard, which never held the values: there the
+  // bug can't show, fixed or not.
+  const look = JSON.stringify({ name: 'Ada', hue: 120 })
+  const exported = async () => {
     const { archive } = await api.post<{ archive: string }>('/api/profiles/default/export', { extra_files: { 'murmur.json': look } })
     const read = ['import sys, tarfile', 'sys.stdout.write(tarfile.open(sys.argv[1]).extractfile("default/murmur.json").read().decode())'].join('\n')
     try {
-      expect((await inHermes('python', '-c', read, archive)).stdout).toBe(look)
+      return (await inHermes('python', '-c', read, archive)).stdout
     } finally {
       await inHermes('rm', '-f', archive)
     }
+  }
+
+  it.runIf(UMBREL_IMAGE)('exports an agent as it is after its browser filled a card', async ({ skip }) => {
+    if (!cardFilled) return skip()
+    expect(await exported()).toBe(look)
+  })
+
+  it.skipIf(UMBREL_IMAGE || GATEWAY)('still scrubs a filled card’s values out of exports on Hermes’s own image', async ({ skip }) => {
+    if (!cardFilled) return skip()
+    expect(await exported(), 'Hermes fixed hermes-agent#149596: drop patch-umbrel-export-vault-values.py from Umbrel’s image, and this test').not.toBe(look)
   })
 
   it('pays with a card for any website, into the checkout’s card frame, and keeps where it was used', async ({ skip }) => {

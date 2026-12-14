@@ -31,6 +31,7 @@ import { People } from '@/features/access/people'
 import { GatewayOff } from '@/features/hermes-gateway/gateway-off'
 import { WhatsAppGlyph } from './whatsapp-glyph'
 import { PersonIcon, PhoneIcon } from '@/ui/icons'
+import { haptic } from '@/lib/haptics'
 
 type Props = { agent: Agent; onClose: () => void }
 
@@ -190,7 +191,10 @@ function Intro({ agent }: { agent: Agent }) {
               role="radio"
               aria-checked={on}
               data-has-icon=""
-              onClick={() => setMode(m.mode)}
+              onClick={() => {
+                if (!on) haptic('select')
+                setMode(m.mode)
+              }}
               initial={{ opacity: 0, y: 6 }}
               animate={{ opacity: 1, y: 0 }}
               transition={{ duration: 0.38, ease, delay: 0.08 + i * 0.05 }}
@@ -439,7 +443,7 @@ function Finish({ agent, link, onClose }: { agent: Agent; link: Link; onClose: (
   const reduce = useReducedMotion()
   const done = link.phase === 'done'
   useEffect(() => {
-    if (done) navigator.vibrate?.(12)
+    if (done) haptic('success')
   }, [done])
   const rise = (delay: number) => ({
     initial: reduce ? { opacity: 0 } : { opacity: 0, y: 8 },

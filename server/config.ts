@@ -7,6 +7,9 @@
 //   env HERMES_URL (+ HERMES_TOKEN, or HERMES_USERNAME / HERMES_PASSWORD)
 //       A managed entry, always first, never removable: a Murmur pinned to one
 //       Hermes, with no choice to make.
+//   env MURMUR_HERMES_KEY_URL + MURMUR_HERMES_KEY
+//       Not an entry: a key for the Hermes at that address, used whichever
+//       entry (or found Hermes) has it (keyFor).
 //   env MURMUR_BUILTIN_HERMES_URL (+ _USERNAME / _PASSWORD)
 //       The Hermes that comes with Murmur (its own container on umbrelOS and in
 //       the Docker compose). Offered on first run; once chosen or added it is
@@ -102,6 +105,10 @@ type Stored = {
 
 export class UrlError extends Error {}
 
+/** A literal local dashboard address. Display names (isThisComputer) also include Docker. */
+export const dashboardLoopback = (url: URL) =>
+  url.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)
+
 /** Accepts what people paste ("192.168.1.20:9119", "https://hermes.example/"), returns a clean base URL. */
 export function normalizeUrl(raw: unknown): string {
   let value = typeof raw === 'string' ? raw.trim() : ''
@@ -118,6 +125,10 @@ export function normalizeUrl(raw: unknown): string {
   }
   url.username = ''
   url.password = ''
+  // If someone pastes the browser launch link, keep only its address. The
+  // one-use ticket belongs to the browser and must never be spent or saved.
+  if (dashboardLoopback(url) && url.pathname === '/webapp/launch' && new URLSearchParams(url.hash.slice(1)).has('ticket'))
+    url.pathname = '/'
   url.search = ''
   url.hash = ''
   url.pathname = url.pathname.replace(/\/+$/, '')
@@ -176,6 +187,31 @@ export const builtinConfig = memo((): { url: string; credentials?: Credentials }
   const password = env.MURMUR_BUILTIN_HERMES_PASSWORD
   return { url, credentials: password ? { username, password } : undefined }
 })
+
+/**
+ * A key this Murmur was given for one Hermes, with that Hermes's address
+ * (MURMUR_HERMES_KEY, MURMUR_HERMES_KEY_URL): on umbrelOS, the Hermes Agent
+ * app's, which both apps' packages derive from the Umbrel. It lets Murmur in
+ * where a browser signs in another way. It goes with requests to that address
+ * alone, however Murmur came to it (found, chosen or saved), and is never
+ * written down, logged or sent to the app.
+ */
+export const keyed = memo((): { url: string; key: string } | null => {
+  const key = env.MURMUR_HERMES_KEY?.trim()
+  if (!key || !env.MURMUR_HERMES_KEY_URL) return null
+  try {
+    return { url: normalizeUrl(env.MURMUR_HERMES_KEY_URL), key }
+  } catch {
+    console.warn(`Murmur: MURMUR_HERMES_KEY_URL isn’t an address (${env.MURMUR_HERMES_KEY_URL}); its key isn’t used.`)
+    return null
+  }
+})
+
+/** The key for the Hermes at this address (normalized), if this Murmur was given one. */
+export const keyFor = (url: string) => {
+  const given = keyed()
+  return given && given.url === url ? given.key : undefined
+}
 
 /** The built-in as a Hermes to talk to, whether or not it's in the list yet. */
 export function builtinTarget(name?: string): Target | null {

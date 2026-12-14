@@ -10,16 +10,16 @@ You need Node 22.18+ (it runs the server's TypeScript directly) and Docker.
 npm install
 
 # 1. A local Hermes, the same image and settings as the Umbrel store app
-docker compose -f dev/docker-compose.yml up -d        # http://localhost:18789
+docker compose -f dev/docker-compose.yml up -d        # its Webapp, http://localhost:9120
 
 # 2. In one terminal, the Murmur server (proxies Hermes)
-HERMES_URL=http://localhost:18789 npm run dev:server   # :3000
+HERMES_URL=http://localhost:9120 HERMES_TOKEN=murmur-dev-webapp-key npm run dev:server   # :3000
 
 # 3. In another, the web app with HMR
 npm run dev:web                                        # http://localhost:5173
 ```
 
-The dev Hermes container is named `hermes-agent_web_1`, just like on Umbrel, and keeps its data in `dev/hermes-data/` (gitignored). The first time you open Murmur it walks you through connecting a model. Vite forwards `/hermes` and `/murmur` to the server. To point it at a server on another port, set `MURMUR_SERVER=http://localhost:3001`.
+The dev Hermes container is named `hermes-agent_web_1`, just like on Umbrel, and keeps its data in `dev/hermes-data/` (gitignored). Its Webapp lets Murmur in with the key from `dev/docker-compose.yml`, as the Hermes Agent app does on Umbrel, and signs in any browser on this computer. The first time you open Murmur it walks you through connecting a model. Vite forwards `/hermes` and `/murmur` to the server. To point it at a server on another port, set `MURMUR_SERVER=http://localhost:3001`.
 
 `HERMES_URL` pins the server to that Hermes, so Murmur never asks where agents live. To work on that first-run choice, start the built-in Hermes too, and run the server without `HERMES_URL` and with a fresh data folder:
 
@@ -27,7 +27,8 @@ The dev Hermes container is named `hermes-agent_web_1`, just like on Umbrel, and
 docker compose -f dev/docker-compose.yml --profile builtin up -d builtin   # Murmur's built-in Hermes, on 127.0.0.1:9119
 DATA_DIR=/tmp/murmur-first-run \
 MURMUR_BUILTIN_HERMES_URL=http://localhost:9119 MURMUR_BUILTIN_HERMES_PASSWORD=murmur-dev-password \
-MURMUR_FIND_HERMES='Hermes Agent=http://localhost:18789' \
+MURMUR_FIND_HERMES='Hermes Agent=http://localhost:9120' \
+MURMUR_HERMES_KEY_URL=http://localhost:9120 MURMUR_HERMES_KEY=murmur-dev-webapp-key \
   npm run dev:server
 ```
 
@@ -50,7 +51,7 @@ MURMUR_FIND_HERMES='Hermes Agent=http://localhost:18789' \
 | `DATA_DIR` | `./data` (`/data` in Docker) | Where `murmur.json` lives |
 | `HERMES_URL` | unset: the app asks where agents live, then uses the Hermes chosen or added there | Pins the Hermes dashboard address, with no choice to make |
 | `HERMES_NAME` | "Hermes Agent", "This computer" or the host | What the app calls the `HERMES_URL` Hermes |
-| `HERMES_TOKEN` | *(read from the dashboard page)* | A fixed Hermes session token, if Hermes has one set |
+| `HERMES_TOKEN` | unset | A fixed Hermes session token for `HERMES_URL` |
 | `HERMES_USERNAME`, `HERMES_PASSWORD` | unset | Sign-in for a password-protected Hermes |
 | `MURMUR_BUILTIN_HERMES_URL` | unset | The Hermes that comes with Murmur (`http://murmur_hermes_1:9119` on umbrelOS, `http://hermes:9119` in `docker-compose.yml`). Unset: no built-in |
 | `MURMUR_BUILTIN_HERMES_USERNAME`, `MURMUR_BUILTIN_HERMES_PASSWORD` | `murmur`, unset | The built-in's dashboard sign-in (its `HERMES_DASHBOARD_BASIC_AUTH_*`) |
@@ -61,16 +62,18 @@ MURMUR_FIND_HERMES='Hermes Agent=http://localhost:18789' \
 | `MURMUR_ALLOWED_ORIGINS` | unset | Extra browser origins allowed to use Murmur (their hosts are allowed too) |
 | `STATIC_DIR` | `dist` | |
 | `MURMUR_LOCAL_MODEL_URLS` | `Ollama=http://ollama_ollama_1:11434,LocalAI=http://localai_api_1:8080` | Local model servers to offer during setup |
+| `MURMUR_ANYWHERE_RELAYS` | the library's own public relays | Relay servers for Anywhere to use instead ([`ANYWHERE.md`](ANYWHERE.md)) |
 
 [`STANDALONE.md`](STANDALONE.md) explains each one, and the server's own API.
 
 ## Architecture
 
-- **`server/`** is a small, dependency-free Node server (`index.ts` is the entry). It serves the built app with an SPA fallback. It also proxies `/hermes/api/*` (REST and the `/api/ws` WebSocket) to Hermes and attaches the dashboard session token on the server side. Nothing else of Hermes is proxied, because its pages carry that token, so the browser never sees it, and everything stays same-origin behind Umbrel's login. When Hermes restarts it rotates the token, and the server picks up the new one on the first 401 or 403.
+- **`server/`** is a small, dependency-free Node server (`index.ts` is the entry). It serves the built app with an SPA fallback and authenticates calls to Hermes over REST and WebSocket on the server. For [local dashboards](STANDALONE.md#local-dashboards), `server/local-dashboard.ts` checks Hermes's per-user `host-serve.json`, token fingerprint and `/api/host/identity`. It checks again on reconnect, even if a socket opens before the next REST call. Older dashboards that put the token in their page still work.
 - **Murmur opens without its server.** `public/sw.js` keeps the built app on the device (the build writes the list of its files into the worker, `keepApp` in `vite.config.ts`) and hands it over when a page gets no answer within three seconds; Hermes and `/murmur` are never answered from it. The app then knows it's on its own (`src/lib/keep-app.ts`), says what's out of reach (`src/state/reach.ts`) and shows what the device kept: the roster and the last connection in local storage, chat lists and recently opened conversations in IndexedDB (`src/state/kept.ts`). Browsers only run a service worker on a secure page, so this needs HTTPS with a certificate the device trusts, or localhost, like notifications do. Nothing is kept in development, and the desktop app, which carries its own server, doesn't use the worker. To try it: `npm run build && npm start`, open `http://localhost:3000`, open a chat or two, then stop the server (or go offline in the browser's developer tools) and reload.
 - **`/murmur/setup`** (`server/setup.ts`, `server/discovery.ts`) is the first-run question of where agents live: the Hermes built into Murmur, or one it found (the Hermes Agent app on umbrelOS, or a Hermes nearby, read briefly and in parallel; a password-protected one is sent nothing). The app's side is `src/state/setup.ts`.
 - **App sign-ins come back through the server.** Before an app's OAuth sign-in, Murmur points its `redirect_uri` at `/hermes/api/mcp/oauth/callback/<app>`. `server/oauth-return.ts` lets that one GET through without Murmur's password cookie or the desktop app's header, since it often lands in the person's own browser; Hermes checks the one-time state, and Murmur shows its own page. See [`hermes/apps-messaging-insights.md`](hermes/apps-messaging-insights.md).
 - **`/murmur/local`** looks for model servers such as Ollama on the Umbrel network, because the browser can't reach other containers. One that answers with no models is still listed, so the app can say it's there but empty.
+- **`/murmur/anywhere`** (`server/anywhere.ts`) lets Murmur's iPhone and Android apps reach this server from away from home, with nothing to set up on a router. It runs on the one library the server may load and never needs (`server/anywhere-iroh.ts`, in `optionalDependencies`), and passes each of a phone's requests to the server's own port. The app's side is `src/state/anywhere.ts` and `src/features/anywhere/`. See [`ANYWHERE.md`](ANYWHERE.md).
 - **Running a model on Hermes's own machine** uses Hermes 0.22's local runtime (`/api/local-models`, through the usual `/hermes` proxy). `src/state/local-tiers.ts` is the table of models Murmur offers, priced the way Hermes's estimator prices a launch; `src/state/local-runtime.ts` installs the runtime if needed, downloads, switches the main agent, and picks a setup up again from Hermes's jobs after a reload. The onboarding playground shows every state (`onboarding.html?screen=connect&open=device&device=downloading`).
 - **`src/hermes/`** talks to Hermes over the same JSON-RPC socket that Hermes Desktop uses:
   - `gateway.ts` owns one connection per Hermes and redials each, and exposes `rpc()`.
@@ -84,7 +87,7 @@ MURMUR_FIND_HERMES='Hermes Agent=http://localhost:18789' \
   - `apps.ts` (MCP apps and their sign-ins), `mail.ts` and `mail-chat.ts` (an agent's email, through the `murmur-mail` plugin), `hosted-apps.ts`, `hosted-apps-consent.ts` and `hosted-apps-chat.ts` (apps through Nous Research, asked once), `vault.ts` (an agent's saved logins, cards and addresses), `whatsapp.ts` (linking, run from the tab), `access.ts` (who can message an agent), `limits.ts` and `insights.ts` (plan gauges, a chat's room and spend, the week), `backups.ts` (export and import an agent), `toolsets.ts` (keeps desktop-only tools off every agent, and Nous's `connections` until the person agrees) and `long-chats.ts` (every agent summarizes a long chat sooner and trims old tool output, which `toolsets.ts` writes with the rest).
   - The live moments inside a turn (plan, helpers, reactions, previews) are pure reducers in `src/features/chat/live.ts`, which `chats.ts` routes events to.
 - **`src/features/`** holds the pieces each screen is built from: `chat/` (thread, composer, tool and approval cards), `group/`, `agents/` (the agent editor and new-group sheets), `agent-page/` with its `routines/`, `memory/`, `telegram/`, `whatsapp/`, `apps/`, `vault/` and `access/` sections, `voice/` (dictation and read aloud), `talk/` (calls with an agent, on Hermes's voice API: [`hermes/voice.md`](hermes/voice.md)), `umbrel/` (what agents find on the Umbrel), `media/`, `settings/`, `connection/` and `onboarding/`. **`src/screens/`** assembles them into routes (wouter, with screen transitions in `src/lib/transitions.ts`), and **`src/ui/`** has the primitives (Button, Sheet, ListRow, Buddy and others).
-- **Dev-only pages** (`playground.html`, `onboarding.html`, `connection.html`, `routines.html`, `ui.html`, `buddy.html`) work under `npm run dev:web` and are never part of `vite build`.
+- **Dev-only pages** (`playground.html`, `onboarding.html`, `connection.html`, `routines.html`, `ui.html`, `buddy.html`) work under `npm run dev:web` and are never part of `vite build`. `native.html` is the shared native app page for both iPhone and Android: under `npm run dev:web` it runs against a made-up relay (`?mock=…`), and `npm run ios:shell` / `npm run android:shell` build it into each app (`vite.native.config.ts`, [`IOS.md`](IOS.md), [`ANDROID.md`](ANDROID.md)).
 - The design rules are in [`DESIGN.md`](DESIGN.md). The Hermes integration specs and the live probe scripts that back them are in [`hermes/`](hermes).
 
 ## Hermes contract tests
@@ -105,7 +108,7 @@ Murmur depends on a lot of Hermes behaviour that no type can describe, such as h
   ```
   Or put the plugin into any image as it starts: `MURMUR_MAIL_PLUGIN=<hermes-agent-umbrel>/umbrel-context/plugins/murmur-mail` tests a working copy without building (into the pinned image, say), and `MURMUR_MAIL_PLUGIN=pinned` takes the one in the pinned Umbrel image. `MURMUR_MAIL_PLUGIN=add` puts nothing in: the email tests have Murmur add it from GitHub, the way it does for a Hermes of someone's own (`addMailPlugin`), so Hermes needs to reach github.com. The plugin's own unit tests live with it, in that repo's `tests/`.
 - **Another Hermes.** Set `HERMES_IMAGE` to test against a different image, for example `HERMES_IMAGE=nousresearch/hermes-agent:latest npm run test:contract`.
-- **In CI.** `ci.yml` runs the suite on every pull request against the pinned Hermes. `hermes-nightly.yml` runs it every night against Hermes's newest release, twice: with the pinned image's `murmur-mail` put into it (`MURMUR_MAIL_PLUGIN=pinned`), so the email tests check that plugin against Hermes's next release too, and with Murmur adding it (`MURMUR_MAIL_PLUGIN=add`), as it does for anyone running that release themselves. It can also be started by hand with any image, such as an Umbrel build you're about to pin.
+- **In CI.** `ci.yml` runs the suite on every pull request against the pinned Hermes. `hermes-nightly.yml` runs it every night against Hermes's newest release, twice: with the pinned image's `murmur-mail` put into it (`MURMUR_MAIL_PLUGIN=pinned`), so the email tests check that plugin against Hermes's next release too, and with Murmur adding it (`MURMUR_MAIL_PLUGIN=add`), as it does for anyone running that release themselves. Hermes's own image doesn't have what Umbrel's adds (local voices, the ChatGPT voice), so those tests are skipped there (`UMBREL_IMAGE` in `test/contract/client.ts`); an Umbrel image without them fails. It can also be started by hand with any image, such as an Umbrel build you're about to pin.
 
 When the suite finds something new about Hermes, add a test for it here, rather than another probe script in `docs/hermes/scripts/`. Those scripts remain for exploring.
 
@@ -116,8 +119,8 @@ When the suite finds something new about Hermes, add a test for it here, rather 
 1. Find the new tag, and the digest of `ghcr.io/getumbrel/hermes-agent-umbrel` at that tag (the image the Hermes Agent app on umbrelOS uses, [`hermes-agent/docker-compose.yml`](https://github.com/getumbrel/umbrel-apps/blob/master/hermes-agent/docker-compose.yml) in umbrel-apps).
 2. Copy the files in, with Hermes's MIT license (its notice has to ship with the copy; the Docker image carries it as `licenses/hermes-agent.LICENSE`):
    ```sh
-   TAG=v0.23.6
-   for f in gateway-contract.generated.ts gateway-events.ts json-rpc-channel.ts json-rpc-gateway.ts; do
+   TAG=v1.0.2
+   for f in gateway-contract.generated.ts gateway-events.ts gateway-liveness-policy.ts json-rpc-channel.ts json-rpc-gateway.ts user-device.ts websocket-url.ts; do
      curl -fsSL "https://raw.githubusercontent.com/NousResearch/hermes-agent/$TAG/apps/shared/src/$f" -o "src/hermes/vendor/$f"
    done
    curl -fsSL "https://raw.githubusercontent.com/NousResearch/hermes-agent/$TAG/LICENSE" -o src/hermes/vendor/LICENSE
@@ -137,6 +140,21 @@ npm run desktop:dist -- --mac --x64 --arm64  # or name the platforms and archite
 ```
 
 `.github/workflows/desktop.yml` builds and smoke-tests all three platforms on every pull request that touches the app. On a version tag, it attaches the installers to the release.
+
+## iPhone, iPad and Android
+
+Murmur's iOS app (`ios/`) is a small native app around this same web app: it shows the person's own Murmur, served by their own server, through a relay inside the app that puts it on a local address. Its own first screens are built from `src/features/native/`. See [`IOS.md`](IOS.md) for how it works and how to run it.
+
+Murmur's Android app (`android/`) is the same arrangement in Kotlin, with a relay of its own (`android/relay`) and the same first screens (`npm run android:shell`). See [`ANDROID.md`](ANDROID.md).
+
+```sh
+npm run ios:shell                      # the app's own page, into ios/Shell/
+npm run android:shell                  # the app's own page, into android/app/src/main/assets/shell/
+open ios/Murmur.xcodeproj              # then Run, on a simulator
+(cd ios/MurmurKit && swift test)       # the relay's tests, on this Mac
+```
+
+`.github/workflows/ios.yml` runs those tests and builds the app, unsigned, for the simulator.
 
 ## Deploy
 

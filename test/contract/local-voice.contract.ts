@@ -6,12 +6,15 @@
 // Nothing big is downloaded here: the providers are checked on their stand-ins. To watch real
 // downloads and real models speak and hear in English and Chinese (about 690 MB), set
 // MURMUR_VOICE_DOWNLOAD=1.
+//
+// Only Umbrel's image has the plugin, so against Hermes's own (the nightly run) all of this is
+// skipped. Umbrel's image without it fails at once.
 
 import { afterAll, beforeAll, describe, expect, inject, it } from 'vitest'
 import { startGateway, stopGateway } from '@/hermes/gateway'
 import { LANGUAGES, chooseVoice, pickVoice, readVoice } from '@/features/talk/voice-setup'
 import { installLocal, readLocal, type LocalVoice } from '@/features/talk/local-voice'
-import { MURMUR, agentName, api, connect, modelRequests, newChat, q, removeAgent, turn, type Socket } from './client'
+import { GATEWAY, MURMUR, UMBREL_IMAGE, agentName, api, connect, modelRequests, newChat, q, removeAgent, turn, type Socket } from './client'
 
 const hermes = inject('hermes')
 let socket: Socket
@@ -45,7 +48,7 @@ const until = async (what: string, ms: number, check: () => Promise<boolean>) =>
   throw new Error(`Timed out waiting for ${what}`)
 }
 
-describe('one pair per language', () => {
+describe.runIf(UMBREL_IMAGE)('one pair per language', () => {
   it('names the pair and what it costs to download', async () => {
     const english = (await readLocal(agent, 'en'))!
     expect(english.language).toBe('en')
@@ -66,7 +69,7 @@ describe('one pair per language', () => {
   })
 })
 
-describe('talking on its own machine with nobody choosing', () => {
+describe.runIf(UMBREL_IMAGE)('talking on its own machine with nobody choosing', () => {
   it('starts with nothing chosen, and picks its own machine when the agent has no ChatGPT plan or OpenAI key', async () => {
     const voice = await readVoice(agent)
     expect(voice).toMatchObject({ unset: true, auto: false, ready: false, localWorks: true })
@@ -88,7 +91,9 @@ describe('talking on its own machine with nobody choosing', () => {
     expect(said).toMatchObject({ provider: 'murmur', data_url: expect.stringMatching(/^data:audio\//) })
     const mime = said.data_url!.slice(5, said.data_url!.indexOf(';'))
     const heard = await api.post<{ transcript?: string }>(`/api/audio/transcribe?${p}`, { data_url: said.data_url, mime_type: mime })
-    expect(heard.transcript).toMatch(/buen[oa]s d[ií]as/i)
+    // On some of CI's machines Whisper's base model hears “Buenos 10” here, and once “el calendario Dolly”
+    // (2026-11-10 on Hermes 0.23, 2026-12-09 on 1.0; right again on a rerun): what every machine hears is the proof.
+    expect(heard.transcript).toMatch(/qu[eé] hay en el calendario/i)
     await api.post(`/api/audio/tts-lease?${p}`, { lease: 'murmur-local-contract', active: false })
   }, 300_000)
 
@@ -100,7 +105,7 @@ describe('talking on its own machine with nobody choosing', () => {
   })
 })
 
-describe('speech for an iPhone, which can’t use Web Audio', () => {
+describe.runIf(UMBREL_IMAGE)('speech for an iPhone, which can’t use Web Audio', () => {
   it('comes as MP4 fragments an audio element can be fed, from the stand-in too', async () => {
     // Spanish has no pair, so this is Piper, which makes a whole clip first.
     await chooseVoice(agent, 'local', { language: language('es') })
@@ -146,7 +151,7 @@ const speech = async (text: string) => {
   return Buffer.from(data_url.split(',')[1], 'base64')
 }
 
-describe('hearing a call from an iPhone', () => {
+describe.runIf(UMBREL_IMAGE)('hearing a call from an iPhone', () => {
   it('hears speech in a recording as it arrives, and a tap hands over the turn for Hermes to transcribe', async () => {
     await chooseVoice(agent, 'local', { language: language('es') })
     const { ws, heard, send, turn } = await openEar()
@@ -161,12 +166,17 @@ describe('hearing a call from an iPhone', () => {
   }, 120_000)
 })
 
-describe('what a live voice answers by itself', () => {
+describe.runIf(UMBREL_IMAGE)('what a live voice answers by itself', () => {
   const texts = (rows: { role: string; content?: unknown }[]) => rows.filter((r) => r.role === 'user' || r.role === 'assistant').map((r) => [r.role, r.content])
+  /** Filed as chats.ts's keepSpoken files it: through the dashboard, or where the gateway keeps the chats, on the chat's socket. */
+  const keep = (chat: string, you: string, voice: string) =>
+    GATEWAY
+      ? socket.request<{ rows?: number[]; busy?: boolean }>('plugin.murmur-voice.spoken', { session_id: chat, you, voice, profile: agent })
+      : api.post<{ rows: number[] }>(`/api/plugins/murmur-voice/spoken?${p}`, { chat, you, voice })
 
   it('goes into the chat as ordinary messages, and the agent sees it', async () => {
     const { runtime, stored } = await newChat(socket, agent)
-    const said = await api.post<{ rows: number[] }>(`/api/plugins/murmur-voice/spoken?${p}`, { chat: stored, you: 'Hey there, how are you?', voice: 'Doing well, thanks for asking.' })
+    const said = await keep(stored, 'Hey there, how are you?', 'Doing well, thanks for asking.')
     expect(said.rows).toEqual([expect.any(Number), expect.any(Number)])
     await turn(socket, runtime, 'Ping', agent)
     // (Not the request that names the chat, which only sees your opening words.)
@@ -186,7 +196,7 @@ describe('what a live voice answers by itself', () => {
 
   it('leaves a chat that only has small talk in the agent’s list', async () => {
     const { stored } = await newChat(socket, agent)
-    await api.post(`/api/plugins/murmur-voice/spoken?${p}`, { chat: stored, you: 'Just saying hi.', voice: 'Hi yourself!' })
+    await keep(stored, 'Just saying hi.', 'Hi yourself!')
     const { sessions } = await api.get<{ sessions: { id: string; preview?: string }[] }>(`/api/sessions?limit=20&${p}`)
     expect(sessions.find((s) => s.id === stored)?.preview).toContain('Just saying hi.')
   })
@@ -194,7 +204,7 @@ describe('what a live voice answers by itself', () => {
   it('makes the chat’s row itself, once the chat’s agent is up', async () => {
     const { stored } = await newChat(socket, agent)
     await new Promise((r) => setTimeout(r, 8000))
-    await api.post(`/api/plugins/murmur-voice/spoken?${p}`, { chat: stored, you: 'Good morning.', voice: 'Morning!' })
+    await keep(stored, 'Good morning.', 'Morning!')
     const rows = (await api.get<{ messages: { role: string; content?: unknown }[] }>(`/api/sessions/${stored}/messages?${p}`)).messages
     expect(texts(rows)).toEqual([
       ['user', 'Good morning.'],
@@ -203,9 +213,27 @@ describe('what a live voice answers by itself', () => {
   }, 30_000)
 
   it('says so when the chat isn’t open', async () => {
+    if (GATEWAY) {
+      // (Which the app opens the chat again on, and finds there's no such chat.)
+      const refused = await socket.failure('plugin.murmur-voice.spoken', { session_id: `local-${'0'.repeat(64)}`, you: 'Hey.', voice: 'Hi.', profile: agent })
+      expect(refused.code).toBe(4001)
+      return
+    }
     const res = await api.call('POST', `/api/plugins/murmur-voice/spoken?${p}`, { chat: 'not-a-chat', you: 'Hey.', voice: 'Hi.' })
     expect(res.status).toBe(404)
   })
+
+  it('waits while the agent is answering, since a chat’s history can’t change under a reply', async () => {
+    const { runtime, stored } = await newChat(socket, agent)
+    const before = socket.events.length
+    await socket.request('prompt.submit', { session_id: runtime, text: `Count [[slow: 300]] [[say: ${'one two three four five six seven eight nine ten '.repeat(3)}]]`, profile: agent })
+    await socket.until('the reply under way', () => socket.events.slice(before).find((e) => e.type === 'message.delta' && e.session_id === runtime))
+    // talk.ts tries again a little later on a 409; keepSpoken says it as one on a gateway Hermes.
+    if (GATEWAY) expect(await keep(stored, 'Still there?', 'Yes!')).toEqual({ busy: true })
+    else expect((await api.call('POST', `/api/plugins/murmur-voice/spoken?${p}`, { chat: stored, you: 'Still there?', voice: 'Yes!' })).status).toBe(409)
+    await socket.until('the reply', () => socket.events.slice(before).find((e) => e.type === 'message.complete' && e.session_id === runtime), 60_000)
+    expect((await keep(stored, 'Still there?', 'Yes!')).rows).toEqual([expect.any(Number), expect.any(Number)])
+  }, 120_000)
 
   it('names a chat started out loud from your words, not Hermes’s note for the model', async () => {
     const { runtime, stored } = await newChat(socket, agent)
@@ -218,7 +246,7 @@ describe('what a live voice answers by itself', () => {
   }, 180_000)
 })
 
-describe.runIf(process.env.MURMUR_VOICE_DOWNLOAD === '1')('real downloads', () => {
+describe.runIf(UMBREL_IMAGE && process.env.MURMUR_VOICE_DOWNLOAD === '1')('real downloads', () => {
   /** Speech as a WAV, then two seconds of silence in the same recording. */
   const spoken = async (text: string) => {
     const wav = await speech(text)

@@ -10,7 +10,7 @@ import { AskAgainContext, Thread, type AskAgain } from '@/features/chat/thread'
 import { RunHeader, useRunItems } from '@/features/routines/run-view'
 import { useChatName } from '@/features/chat-screen/chat-name'
 import { Composer, type ComposerHandle } from '@/features/chat/composer'
-import { newChatDraft } from '@/features/chat/use-draft'
+import { carryDraft, newChatDraft } from '@/features/chat/use-draft'
 import { DropZone } from '@/features/chat-screen/drop-zone'
 import type { MediaContext } from '@/features/media/context'
 import type { ChatItem } from '@/features/chat/types'
@@ -49,6 +49,7 @@ import { VaultSheet } from '@/features/vault'
 import { useVaultPlusItems } from '@/features/vault/plus-items'
 import { stopSpeaking, useSpeech } from '@/features/voice/speech'
 import { TalkCall } from '@/features/talk/call'
+import { useChatArrivals } from '@/features/chat/arrivals'
 import { endCall, setMinimized, startCall, switchVoice, useTalk, type CallPlan } from '@/features/talk/talk'
 import { micSupported } from '@/features/talk/mic'
 import { SecureSheet } from '@/features/talk/secure-sheet'
@@ -66,6 +67,7 @@ import {
   type Voice,
 } from '@/features/talk/voice-setup'
 import { useConnection } from '@/hermes/gateway'
+import { useRestarting } from '@/hermes/restarts'
 import { askAgainAt, dontAskAgain, isKept, refreshAskAgain, useAskAgain } from '@/state/ask-again'
 import { useAwayOn } from '@/state/reach'
 import { useChatUsage } from '@/state/insights'
@@ -85,6 +87,7 @@ import {
   ContinueError,
   continueFrom,
   continueHere,
+  replyInRun,
   createChat,
   dismissItem,
   getChat,
@@ -145,10 +148,17 @@ function cantContinue(e: unknown) {
   return 'Couldn’t continue in a new chat. Check that Hermes is running, then try again.'
 }
 
+/** Tells apart messages sent in the same moment, before their chat exists. */
+let startCount = 0
+
 // One agent, one conversation. /chat/:agent opens the latest chat (or a new
 // one), /chat/:agent/new is a blank chat that Hermes only creates on the first
 // message, and /chat/:agent/:id is a stored chat.
 
+
+type Making = { made: Promise<string>; more: Set<string>; stop?: boolean }
+
+const callOn = () => useTalk.getState().open
 
 export function ChatScreen({ agentId, chatId }: { agentId: string; chatId?: string }) {
   const agents = useAgents()
@@ -179,12 +189,31 @@ export function ChatScreen({ agentId, chatId }: { agentId: string; chatId?: stri
   useEffect(() => (id ? () => leaveChat(id) : undefined), [id])
   // What the agent started and left going is kept current while its chat is on screen.
   useEffect(() => (id ? watchRunning(id) : undefined), [id])
+  // What comes to you here (the reply finishing, the agent asking) is felt; not while a call speaks for it.
+  useChatArrivals(id, callOn)
 
   // A blank chat keeps its model choice locally until Hermes creates it.
   const [draftPick, setDraftPick] = useState<ModelPick>()
   const [draftEffort, setDraftEffort] = useState<string>()
   const [starting, setStarting] = useState<ChatItem | null>(null)
+  // More sent while the chat is still being made: shown at once, and sent the moment it exists.
+  const [startingMore, setStartingMore] = useState<ChatItem[]>([])
+  // The chat being made for this blank chat, the messages sent meanwhile that follow its first, and
+  // whether Stop was pressed meanwhile (it's stopped as soon as it exists).
+  const making = useRef<Making>(undefined)
   const born = useRef<string>(undefined)
+  // Each place the screen is taken to. Left before it's made, a blank chat's first message carries on
+  // into a chat of its own, in the list, without pulling you back to it, and a blank chat opened then
+  // is a new one.
+  const visit = useRef(0)
+  useEffect(() => {
+    visit.current++
+    if (id && id === born.current) return
+    making.current = undefined
+    setStarting(null)
+    setStartingMore([])
+  }, [agentId, id])
+  useEffect(() => () => void visit.current++, [])
   useEffect(() => {
     if (!isDraft) return
     setDraftPick(undefined)
@@ -194,13 +223,15 @@ export function ChatScreen({ agentId, chatId }: { agentId: string; chatId?: stri
   const status = chat?.status ?? (starting ? 'thinking' : 'idle')
   // A routine's run reads as a report, under what the routine is.
   const runOfChat = useRunOf(agentId, id)
-  const run = useRunItems(runOfChat, useSolo(chat?.items ?? (starting ? [starting] : [])))
+  const run = useRunItems(runOfChat, useSolo(chat?.items ?? (starting ? [starting, ...startingMore] : [])))
   // Asleep while nothing of the agent can be reached (state/reach.ts).
   const hermes = hermesOf(agentId)
   const away = useAwayOn(hermes)
   const online = useConnection((s) => s.state === 'open' || !s.everOpened, hermes) && !away
-  // Your message is waiting for the connection: Hermes hasn't got it, so nothing's thinking about it yet.
-  const connected = useConnection((s) => s.state === 'open', hermes)
+  // Your message is waiting for the connection (or for Hermes to be back from a restart under way):
+  // Hermes hasn't got it, so nothing's thinking about it yet.
+  const restarting = useRestarting(hermes)
+  const connected = useConnection((s) => s.state === 'open', hermes) && !restarting
   const held = !connected && !!run.items.findLast((i) => i.kind === 'user' && i.pending)
   const busy = (status === 'thinking' || status === 'working' || status === 'waiting') && !held
   // What the routines set up here have found since, each where it came in.
@@ -226,38 +257,71 @@ export function ChatScreen({ agentId, chatId }: { agentId: string; chatId?: stri
   const name = useChatName(agentId, id, chat, { fresh: !!id && id === born.current })
   const subtitle = isDraft ? 'New chat' : name
 
-  // Stop pressed while the chat is still being made: stop it as soon as it exists.
-  const stopEarly = useRef(false)
+  // The blank chat is a stored one now. Same component, new URL: the thread carries on
+  // without a flash, and what's been typed meanwhile stays in the box.
+  const bornAs = (newId: string, from: string, at: number) => {
+    carryDraft(newChatDraft(from), newId)
+    if (visit.current !== at) return
+    born.current = newId
+    navigate(`/chat/${from}/${newId}`, { replace: true })
+  }
   const start = async (text: string, files: File[]) => {
-    if (!agent || starting) return
+    if (!agent) return
     const attachments = attachmentsOf(files)
     const local: ChatItem = {
       kind: 'user',
-      id: `start-${Date.now()}`,
+      id: `start-${Date.now()}-${startCount++}`,
       text,
       at: Date.now(),
       attachments: attachments.length ? attachments : undefined,
+      // Hermes hasn't got it: with Hermes away or restarting, it shows it's waiting, as any message does.
+      pending: true,
     }
-    stopEarly.current = false
+    // Another message before the chat exists: it follows the first, as it would a moment later.
+    if (making.current) {
+      making.current.more.add(local.id)
+      setStartingMore((more) => [...more, local])
+      return making.current.made.then((newId) => send(newId, text, files, { itemId: local.id, attachments }), () => {})
+    }
     setStarting(local)
+    const from = agentId
+    const at = visit.current
+    const made = createChat(from, {
+      speaker: speakerOf(agent),
+      ...draftPick,
+      reasoning: draftEffort,
+    })
+    const more = new Set<string>()
+    const entry: Making = { made, more }
+    making.current = entry
+    // Made (or not): the chat holds what was sent, and from here a message goes by the chat's own
+    // id. A blank chat opened meanwhile, while a file is still on its way, is a new one.
+    const settle = () => {
+      if (making.current?.made === made) making.current = undefined
+      setStarting((s) => (s === local ? null : s))
+      setStartingMore((shown) => shown.filter((m) => !more.has(m.id)))
+    }
+    let newId: string | undefined
     try {
-      const newId = await createChat(agentId, {
-        speaker: speakerOf(agent),
-        ...draftPick,
-        reasoning: draftEffort,
-      })
-      // Same component, new URL: the thread carries on without a flash.
-      born.current = newId
-      navigate(`/chat/${agentId}/${newId}`, { replace: true })
-      await send(newId, text, files, { itemId: local.id, attachments })
-      if (stopEarly.current) void stop(newId)
+      newId = await made
+      bornAs(newId, from, at)
+      const sent = send(newId, text, files, { itemId: local.id, attachments })
+      settle()
+      await sent
+      if (entry.stop) void stop(newId)
     } catch {
+      settle()
       attachments.forEach((a) => a.kind === 'image' && a.url && URL.revokeObjectURL(a.url))
+      // No chat to hold it: what was written stays to send again, unless something new is in the box.
+      if (newId === undefined && !composer.current?.text().trim()) {
+        composer.current?.setText(text)
+        if (files.length) composer.current?.addFiles(files)
+      }
       toast.error('Can’t start a chat right now. Check that Hermes is running, then try again.')
-    } finally {
-      setStarting(null)
     }
   }
+
+  const stopMaking = () => void (making.current && (making.current.stop = true))
 
   const composer = useRef<ComposerHandle>(null)
 
@@ -411,6 +475,18 @@ export function ChatScreen({ agentId, chatId }: { agentId: string; chatId?: stri
   const post = (text: string, files: File[] = []) => {
     // Talking in an archived chat again brings it back among the rest.
     if (stored?.archived) void act.unarchive(stored)
+    // A routine's run that Hermes keeps as it ran goes on in a chat of its own, and you with it.
+    if (id && runOfChat)
+      return replyInRun(id, text, files)
+        .then((copy) => {
+          if (!copy) return
+          void qc.invalidateQueries({ queryKey: ['chats', agentId] })
+          navigate(`/chat/${agentId}/${copy}`, { replace: true })
+        })
+        .catch(() => {
+          toast.error('Couldn’t send that. Try again.')
+          refill(text)
+        })
     return id ? send(id, text, files) : start(text, files)
   }
   // A question asked from elsewhere (the Apps sheet) opens this blank chat as if typed.
@@ -623,7 +699,7 @@ export function ChatScreen({ agentId, chatId }: { agentId: string; chatId?: stri
   // Esc stops the reply (listed as "Stop reply" in src/features/commands/shortcuts.tsx),
   // unless it's closing something first: a sheet, a menu, the palette, an edit, dictation.
   const stopNow = useRef<() => void>(undefined)
-  stopNow.current = busy ? (id ? () => void stop(id) : starting ? () => (stopEarly.current = true) : undefined) : undefined
+  stopNow.current = busy ? (id ? () => void stop(id) : starting ? stopMaking : undefined) : undefined
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== 'Escape' || e.defaultPrevented || e.isComposing || !stopNow.current) return
@@ -746,9 +822,9 @@ export function ChatScreen({ agentId, chatId }: { agentId: string; chatId?: stri
       newChat: id
         ? undefined
         : async () => {
+            const at = visit.current
             const newId = await createChat(agentId, { speaker: speakerOf(agent), ...draftPick, reasoning: draftEffort })
-            born.current = newId
-            navigate(`/chat/${agentId}/${newId}`, { replace: true })
+            bornAs(newId, agentId, at)
             return newId
           },
     })
@@ -890,7 +966,7 @@ export function ChatScreen({ agentId, chatId }: { agentId: string; chatId?: stri
 
   if (gone)
     return (
-      <div className="grid h-dvh place-items-center bg-bg">
+      <div className="grid h-dvh place-items-center bg-bg safe-x">
         <NotFound
           title="This agent isn’t here anymore"
           body="It may have been deleted. Pick another agent to keep chatting."
@@ -906,7 +982,7 @@ export function ChatScreen({ agentId, chatId }: { agentId: string; chatId?: stri
       <div
         ref={root}
         // With the keyboard up, the chat is what's left above it.
-        className="hue-scope relative flex h-dvh flex-col overflow-hidden bg-bg talk-under keyboard:h-[calc(100dvh-var(--keyboard))]"
+        className="hue-scope relative flex h-dvh flex-col overflow-hidden bg-bg safe-x talk-under keyboard:h-[calc(100dvh-var(--keyboard))]"
         data-talk={talkOpen || undefined}
         style={{ '--hue': agent?.hue ?? 278 } as CSSProperties}
       >
@@ -1053,7 +1129,7 @@ export function ChatScreen({ agentId, chatId }: { agentId: string; chatId?: stri
                 handle={composer}
                 files
                 onSend={onSend}
-                onStop={id ? () => void stop(id) : starting ? () => (stopEarly.current = true) : undefined}
+                onStop={id ? () => void stop(id) : starting ? stopMaking : undefined}
                 busy={busy}
                 disabled={!typable}
                 placeholder={agent ? `Message ${clip(agent.name)}` : 'Message'}

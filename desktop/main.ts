@@ -26,8 +26,11 @@ import {
   type WebContents,
 } from 'electron'
 import { randomBytes } from 'node:crypto'
+import { existsSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { startServer, type RunningServer, type ServerOptions } from '../server/app.ts'
+import { stopAnywhere } from '../server/anywhere.ts'
+import { loadIroh } from '../server/anywhere-iroh.ts'
 import type { NativeNote } from '../server/notifications.ts'
 import { contextMenu, onNewWindow } from './menu.ts'
 import { readState, saveState, type Bounds } from './state.ts'
@@ -54,8 +57,18 @@ if (SMOKE && isMac) app.commandLine.appendSwitch('use-mock-keychain')
 // Only this app's own pages send the header, so nothing else on the computer
 // can use the server through its port. A new one every launch. Not a cookie:
 // cookies ignore the port, so the page would hand one to any other loopback
-// server it loads an image from.
+// server it loads an image from. The one other way in is a device added in
+// Settings › Devices: the server's Anywhere adds the header to that device's
+// requests itself, from inside this process, and the device never learns it
+// (server/anywhere.ts, docs/DESKTOP.md).
 const ACCESS = { name: 'x-murmur-desktop', value: randomBytes(32).toString('base64url') }
+
+// The library Devices runs on, with the binary for the machine this build is
+// for, carried beside the app's bundle (desktop/scripts/after-pack.cjs): never
+// inside app.asar, since a binary can't be loaded from there. A build for a
+// machine the library has no binary for (an Intel Mac) carries none, and
+// Settings has no Devices. In development it's node_modules'.
+const IROH_DIR = app.isPackaged ? join(process.resourcesPath, 'app.asar.unpacked', 'iroh') : undefined
 
 const TITLE_BAR_HEIGHT = 44
 const theme = () =>
@@ -83,9 +96,14 @@ async function serve() {
     dataDir: app.getPath('userData'),
     staticDir: join(__dirname, 'web'),
     // The app's settings only: a HERMES_URL or MURMUR_PASSWORD in the shell that opened it isn't meant for it.
-    env: {},
+    env: {
+      // Where a local `hermes dashboard` publishes its address for this account.
+      XDG_STATE_HOME: process.env.XDG_STATE_HOME,
+      HERMES_GATEWAY_LOCK_DIR: process.env.HERMES_GATEWAY_LOCK_DIR,
+    },
     requireHeader: ACCESS,
     notify,
+    irohDir: IROH_DIR,
   }
   // The last port again if it's free: the app's local storage belongs to its origin, port included.
   const wanted = DEV_SERVER_PORT ?? readState().port
@@ -305,18 +323,24 @@ function guardSession() {
   ses.setPermissionCheckHandler((_contents, permission, requestingOrigin) => ours(requestingOrigin) && PERMISSIONS.has(permission))
 
   // The access header, on requests to Murmur's server from its own pages only: not from
-  // an agent's sandboxed preview, whose origin is opaque.
-  const ownPage = (frame: Electron.WebFrameMain | null | undefined) => {
-    try {
-      return !frame || frame.origin === origin
-    } catch {
-      return false
+  // an agent's sandboxed preview (whose origin is opaque) or a Blob Worker it spawned.
+  const ownRequest = (details: Electron.OnBeforeSendHeadersListenerDetails) => {
+    if (details.resourceType === 'mainFrame') return true
+    const frame = details.frame
+    if (frame) {
+      try {
+        return frame.origin === origin
+      } catch {
+        return false
+      }
     }
+    // `initiatorOrigin` is `'null'` for an opaque-origin sandboxed preview's worker and `undefined` only for browser-started requests.
+    return !details.initiatorOrigin || details.initiatorOrigin === origin
   }
   const wsOrigin = origin.replace(/^http/, 'ws')
   ses.webRequest.onBeforeSendHeaders({ urls: [`${origin}/*`, `${wsOrigin}/*`] }, (details, done) => {
     const headers = { ...details.requestHeaders }
-    if (details.resourceType === 'mainFrame' || ownPage(details.frame)) headers[ACCESS.name] = ACCESS.value
+    if (ownRequest(details)) headers[ACCESS.name] = ACCESS.value
     done({ requestHeaders: headers })
   })
 
@@ -388,7 +412,18 @@ function smoke(window: BrowserWindow) {
     for (let i = 0; i < 100; i++) {
       if (await window.webContents.executeJavaScript(rendered).catch(() => false)) {
         clearTimeout(timer)
-        console.log(`murmur-smoke-ok ${app.getVersion()} ${process.platform}-${process.arch}`)
+        // The library Devices runs on, where this build carries a binary for this machine: it must load here, in the packaged app.
+        // A universal Mac build carries Apple silicon's binary beside index.js; an Intel Mac has no binary to load.
+        const hasOwnBinary = (dir: string) => {
+          if (!existsSync(join(dir, 'index.js'))) return false
+          if (process.platform === 'darwin' && process.arch === 'x64') {
+            return existsSync(join(dir, 'iroh.darwin-x64.node')) || existsSync(join(dir, 'iroh.darwin-universal.node'))
+          }
+          return true
+        }
+        const carried = IROH_DIR ? hasOwnBinary(IROH_DIR) : false
+        if (carried && !(await loadIroh(IROH_DIR))) return fail('this build carries the library Devices runs on, and it doesn’t load')
+        console.log(`murmur-smoke-ok ${app.getVersion()} ${process.platform}-${process.arch} devices=${carried ? 'yes' : 'no'}`)
         return app.exit(0)
       }
       await new Promise((done) => setTimeout(done, 200))
@@ -441,13 +476,42 @@ if (!app.requestSingleInstanceLock()) {
   })
   app.on('before-quit', () => {
     quitting = true
+    // A device that's connected through Devices is hung up on now, and told why, while the windows close: the app
+    // doesn't wait on it (holding a quit back here keeps a Mac app from quitting on SIGTERM), and hanging up is sent
+    // at once, so it's gone before the app is.
+    void stopAnywhere()
   })
   // Installing an update closes the windows before 'before-quit'.
-  if (isMac) autoUpdater.on('before-quit-for-update', () => (quitting = true))
+  if (isMac) {
+    autoUpdater.on('before-quit-for-update', () => {
+      quitting = true
+      void stopAnywhere()
+    })
+  }
   app.on('window-all-closed', () => {
     if (!isMac) app.quit()
   })
-  app.on('will-quit', () => void server?.close())
+  let closing = false
+  app.on('will-quit', (event) => {
+    if (!server || closing) return
+    closing = true
+    event.preventDefault()
+    const running = server
+    server = null
+    const exit = () => app.exit(0)
+    const timer = setTimeout(exit, 400)
+    timer.unref?.()
+    void running.close().then(
+      () => {
+        clearTimeout(timer)
+        exit()
+      },
+      () => {
+        clearTimeout(timer)
+        exit()
+      },
+    )
+  })
 
   void app.whenReady().then(start)
 }

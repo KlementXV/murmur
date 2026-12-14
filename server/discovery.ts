@@ -5,18 +5,20 @@
 // app at its container address), else a few likely places. Each is asked, all
 // at once and briefly, for its public /api/status: is it Hermes, which
 // version, and does it need a password. Only one that doesn't is read further,
-// with the token that same host hands out in its own page (as connecting to it
-// would): its agents, how many chats, whether a model is set up. A Hermes that
-// needs a password is sent nothing at all. Credentials Murmur holds only ever
-// go to the address they were set up for. One that answered and then goes
+// with the local dashboard's private token, an older one's page token, or the
+// key Murmur was given for that address (as connecting to it would): its agents, how many
+// chats, whether a model is set up. Any other Hermes that needs a sign-in is
+// sent nothing at all. Credentials Murmur holds only ever go to the address
+// they were set up for. One that answered and then goes
 // quiet is still offered for a while, marked away: most often it's updating.
 //
 // The built-in: its public /api/health says when it's up (a first start takes
 // a while), then Murmur signs in as it always will.
 
 import { createHash } from 'node:crypto'
-import { isThisComputer, memo, normalizeUrl, setting, UMBREL_HOST } from './config.ts'
-import { createHermes, MIN_HERMES_VERSION, olderThan, waysIn, type Hermes, type SignIn } from './hermes.ts'
+import { isThisComputer, keyFor, memo, normalizeUrl, setting, UMBREL_HOST } from './config.ts'
+import { ConnectError, createHermes, MIN_HERMES_VERSION, olderThan, waysIn, type Hermes, type SignIn } from './hermes.ts'
+import { localDashboard } from './local-dashboard.ts'
 
 // ── Where to look ───────────────────────────────────────────────────────────
 
@@ -103,10 +105,20 @@ export type PublicStatus = {
   fromImage?: boolean
 }
 
-/** Hermes's public status (no credentials sent), or null when it isn't a Hermes that answers. */
+/**
+ * Hermes's public status, or null when it isn't a Hermes that answers. No
+ * credentials go with it, but for the key Murmur was given for this very
+ * address (keyFor): a Webapp names its install only to those it lets in, and
+ * that's how it's known for the same Hermes as its old dashboard.
+ */
 export async function publicStatus(url: string, timeout = PUBLIC_MS): Promise<PublicStatus | null> {
+  const key = keyFor(url)
   try {
-    const res = await fetch(`${url}/api/status`, { redirect: 'manual', signal: AbortSignal.timeout(timeout) })
+    const res = await fetch(`${url}/api/status`, {
+      redirect: 'manual',
+      signal: AbortSignal.timeout(timeout),
+      ...(key && { headers: { 'x-hermes-session-token': key } }),
+    })
     const body = (await res.json()) as { version?: unknown; auth_required?: unknown; auth_flows?: unknown; install_id?: unknown; can_update_hermes?: unknown } | null
     if (!res.ok || typeof body?.version !== 'string' || !('auth_required' in body)) return null
     return {
@@ -232,6 +244,8 @@ export type Found = Contents & {
   /** It runs from an image, updated by pulling a newer one. */
   fromImage?: boolean
   needsSignIn?: boolean
+  /** A local dashboard with no usable key has no sign-in form. */
+  accessError?: string
   /** With `needsSignIn`: how it takes one, once asked. */
   signIns?: SignIn[]
   /** It answered a while ago and doesn't now: what it showed then (see remembered()). */
@@ -256,14 +270,16 @@ async function look(c: Candidate): Promise<Found | null> {
   }
   if (olderThan(status.version, MIN_HERMES_VERSION))
     Object.assign(found, { outdated: true, minVersion: MIN_HERMES_VERSION, ...(status.fromImage && { fromImage: true }) })
-  // Behind a sign-in: nothing more is sent its way until someone signs in, beyond asking how.
-  if (status.authRequired) return { ...found, needsSignIn: true, signIns: await signInsAt(c.url, !!status.nativeSignIn) }
+  // Behind a sign-in, without a key for it: nothing more is sent its way until someone signs in, beyond asking how.
+  if (status.authRequired && !keyFor(c.url))
+    return { ...found, needsSignIn: true, signIns: await signInsAt(c.url, !!status.nativeSignIn) }
   const hermes = createHermes({ id: c.id, name: c.name, url: c.url, source: 'saved' })
   const described = (async (): Promise<Partial<Found>> => {
     try {
       await hermes.restAuth()
-    } catch {
-      // It hands out no token after all (e.g. behind a proxy that asks for a sign-in).
+    } catch (error) {
+      if (localDashboard(new URL(c.url)) && error instanceof ConnectError && error.status === 'needs-login')
+        return { accessError: error.message }
       return { needsSignIn: true }
     }
     return contents(hermes, Math.max(500, until - Date.now()))

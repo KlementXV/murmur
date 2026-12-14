@@ -3,18 +3,21 @@
 
 import http from 'node:http'
 import type net from 'node:net'
-import { createReadStream, statSync } from 'node:fs'
+import { createReadStream, readFileSync, statSync } from 'node:fs'
 import { timingSafeEqual } from 'node:crypto'
 import { extname, join, normalize, resolve, sep } from 'node:path'
 import { cookieValue, handleAccess, isSignedIn, onSignOut } from './access.ts'
+import { handleAnywhere, startAnywhere, stopAnywhere } from './anywhere.ts'
 import { memo, setting, useEnv, type Env } from './config.ts'
 import { handleBrowserFrames } from './browser-frames.ts'
 import { handleMade, stopMade } from './made.ts'
+import { handleNews, startNews } from './news.ts'
 import { handleAskAgain, startAskAgain, stopAskAgain } from './ask-again.ts'
-import { handleConnection, hermesFor, onDrop, requestTarget, syncHermesCookie } from './connection.ts'
+import { handleConnection, hermesFor, onDrop, requestTarget, startFollowing, stopFollowing, syncHermesCookie } from './connection.ts'
 import { accepted, hostAllowed, originAllowed, requestUrl, sendJson } from './http.ts'
+import { APP_FLOOR } from '../shared/native-app.ts'
 import { handleNotifications, startNotifications, stopNotifications, type NativeNote } from './notifications.ts'
-import { isOAuthReturn } from './oauth-return.ts'
+import { isOAuthReturn, OAUTH_RETURN } from './oauth-return.ts'
 import { handleSignIn, isSignInReturn, signInReturn } from './sso.ts'
 import { createProxy, refuse } from './proxy.ts'
 import { handleSetup, setupSettled, startSetup } from './setup.ts'
@@ -102,6 +105,26 @@ const ENCODINGS = [
   ['gzip', '.gz'],
 ] as const
 
+/**
+ * What Murmur says of itself on every page, for its own apps on a phone (shared/native-app.ts): its version (the built
+ * app says, in version.json) and the oldest app it works with. An app that's fallen too far behind, or got too far
+ * ahead, says so in Murmur's place instead of failing in ways nobody could explain.
+ */
+const versions = new Map<string, string | null>()
+function pageHeaders(staticDir: string) {
+  if (!versions.has(staticDir)) {
+    let version: unknown = null
+    try {
+      version = (JSON.parse(readFileSync(join(staticDir, 'version.json'), 'utf8')) as { version?: unknown }).version
+    } catch {
+      // Not built with one (a development build): it says only which apps it takes.
+    }
+    versions.set(staticDir, typeof version === 'string' && /^[\w.+-]{1,32}$/.test(version) ? version : null)
+  }
+  const version = versions.get(staticDir)
+  return { 'murmur-app-floor': APP_FLOOR, ...(version && { 'murmur-version': version }) }
+}
+
 function serveStatic(staticDir: string, req: http.IncomingMessage, res: http.ServerResponse, url: URL) {
   const pathname = decodeURIComponent(url.pathname) // checked by requestUrl
   let file = normalize(join(staticDir, pathname))
@@ -136,6 +159,7 @@ function serveStatic(staticDir: string, req: http.IncomingMessage, res: http.Ser
     'content-length': body.size,
     'cache-control': immutable ? 'public, max-age=31536000, immutable' : 'no-cache',
     ...(body.encoding && { 'content-encoding': body.encoding }),
+    ...(extname(file) === '.html' && pageHeaders(staticDir)),
     // Caches keep one copy per encoding, even of a file that went uncompressed.
     ...(compressible && { vary: 'Accept-Encoding' }),
   })
@@ -174,6 +198,11 @@ export type ServerOptions = {
   requireHeader?: { name: string; value: string }
   /** Shows a notification on this computer, for an app that embeds the server (notifications.ts). */
   notify?: (note: NativeNote) => void
+  /**
+   * Where the library Devices runs on (anywhere-iroh.ts) is, for an app that carries it beside its own bundle rather
+   * than in node_modules (the desktop app). Default: node_modules.
+   */
+  irohDir?: string
 }
 
 export type RunningServer = { url: string; port: number; server: http.Server; close: () => Promise<void> }
@@ -212,7 +241,11 @@ export function startServer(options: ServerOptions = {}): Promise<RunningServer>
     env = { ...env, ...(options.dataDir && { DATA_DIR: options.dataDir }), ...(options.staticDir && { STATIC_DIR: options.staticDir }) }
   }
   useEnv(env)
+  // First, while the data folder is as this start found it: a fresh one never shows what's new (news.ts).
+  startNews()
   startSetup()
+  // A saved Hermes Agent app at its dashboard moves to its Webapp, once that's there (connection.ts).
+  void setupSettled().then(startFollowing)
   // Telegram setups a restart interrupted carry on once the Hermes is settled.
   void setupSettled().then(startTelegram)
   // Notifications, for the devices that asked, from every Hermes Murmur knows.
@@ -247,6 +280,22 @@ export function startServer(options: ServerOptions = {}): Promise<RunningServer>
       // A notification's link opens on the Hermes it's from (?hermes=<id>).
       syncHermesCookie(req, res, page ? url : undefined)
       if (page) return serveStatic(staticDir, req, res, url)
+      if (path === '/murmur/shell.json' && (req.method === 'GET' || req.method === 'HEAD')) {
+        const manifest = join(staticDir, 'murmur-shell.json')
+        const stat = statSafe(manifest)
+        if (!stat?.isFile()) return sendJson(res, 404, { error: 'not_found' })
+        res.writeHead(200, {
+          ...STATIC_HEADERS,
+          'content-type': 'application/json',
+          'content-length': stat.size,
+          'cache-control': 'no-cache',
+        })
+        if (req.method === 'HEAD') return void res.end()
+        createReadStream(manifest)
+          .on('error', () => res.destroy())
+          .pipe(res)
+        return
+      }
       const mutating = req.method !== 'GET' && req.method !== 'HEAD'
       if ((isHermes(path) || mutating) && !originAllowed(req)) return sendJson(res, 403, { error: 'cross_origin' })
       if (isHermes(path) && !isHermesApi(path)) return sendJson(res, 404, { error: 'not_found' })
@@ -262,6 +311,8 @@ export function startServer(options: ServerOptions = {}): Promise<RunningServer>
       if (await handleMatrix(req, res, path)) return
       if (await handleNotifications(req, res, path)) return
       if (await handleAskAgain(req, res, path)) return
+      if (await handleAnywhere(req, res, path)) return
+      if (await handleNews(req, res, path)) return
       if (await handleUmbrel(req, res, url)) return
       if (await handleVoiceKey(req, res, url)) return
       if (await handleSiteIcon(req, res, url)) return
@@ -282,7 +333,9 @@ export function startServer(options: ServerOptions = {}): Promise<RunningServer>
     socket.on('error', () => socket.destroy())
     const url = requestUrl(req)
     if (!url) return refuse(socket, 400, 'Bad Request')
-    if (!isHermesApi(url.pathname)) return refuse(socket, 404, 'Not Found')
+    if (!isHermesApi(url.pathname) || isOAuthReturn(req, url.pathname) || url.pathname.startsWith(OAUTH_RETURN)) {
+      return refuse(socket, 404, 'Not Found')
+    }
     if (!carriesHeader(req) || !hostAllowed(req) || !originAllowed(req)) return refuse(socket, 403, 'Forbidden')
     if (!isSignedIn(req)) return refuse(socket, 401, 'Unauthorized')
     setupSettled()
@@ -298,10 +351,13 @@ export function startServer(options: ServerOptions = {}): Promise<RunningServer>
   server.headersTimeout = 60_000
   server.keepAliveTimeout = 65_000
 
-  const close = () =>
-    new Promise<void>((done) => {
+  const close = async () => {
+    // Anywhere first, and waited for: its phones are hung up on and told why, not left to find out.
+    const anywhereStopped = stopAnywhere()
+    await new Promise<void>((done) => {
       for (const fn of unsubscribe) fn()
       stopTelegram()
+      stopFollowing()
       stopMatrix()
       stopNotifications()
       stopAskAgain()
@@ -310,6 +366,8 @@ export function startServer(options: ServerOptions = {}): Promise<RunningServer>
       server.close(() => done())
       server.closeAllConnections()
     })
+    await anywhereStopped
+  }
 
   return new Promise((ready, fail) => {
     const failed = (error: Error) => {
@@ -320,6 +378,9 @@ export function startServer(options: ServerOptions = {}): Promise<RunningServer>
     server.listen(options.port ?? Number(env.PORT ?? 3000), options.host, () => {
       server.off('error', failed)
       const port = (server.address() as net.AddressInfo).port
+      // Murmur's own app on a phone, let in through this same listener (anywhere.ts). In an app that keeps the server
+      // to itself, a phone's requests carry the app's header, which Anywhere adds and the phone never sees.
+      startAnywhere({ port, host: options.host, access: options.requireHeader, irohDir: options.irohDir })
       const host = !options.host || options.host === '0.0.0.0' || options.host === '::' ? 'localhost' : options.host
       ready({ url: `http://${host.includes(':') ? `[${host}]` : host}:${port}`, port, server, close })
     })

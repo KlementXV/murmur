@@ -5,6 +5,11 @@
 //
 // `gateway` is all of them as one: its listeners hear every Hermes, and each
 // event and request says which it came from (`hermes`).
+//
+// Each connection's first frame says where that Hermes keeps its chats: in the
+// dashboard (every Hermes before 1.0, and 1.0 set to keep them there), or in
+// its gateway. To the second kind, calls and events go through the gateway's
+// translation (shared/chat-wire.ts); nothing past this module tells them apart.
 
 import { create } from 'zustand'
 import {
@@ -14,8 +19,10 @@ import {
   type GatewayEventName,
 } from './vendor/json-rpc-gateway'
 import type { ServerRequest as WireRequest } from './vendor/json-rpc-channel'
+import { chatModelOf, gatewayWire, READY_WAIT_MS, type ChatModel, type GatewayWire, type Prompt } from '@shared/chat-wire.ts'
 import { SESSION_CHECK } from './rest'
 import { browserServers, firstHermes, HERMES_GONE, HERMES_PARAM, hermesIds, noteHome, onHermesIds } from './instance'
+import { endRestart, isRestarting, noteOpened, onRestarts, readRestarts } from './restarts'
 import { noteAnswer, routeCall } from './route'
 
 /** An event from Hermes, and which Hermes. */
@@ -34,18 +41,64 @@ type Link = {
   awayTimer: ReturnType<typeof setTimeout> | undefined
   /** Being dialed (and redialed): not before the app starts, nor for a Hermes it's left or can't use. */
   live: boolean
+  /** Where this Hermes keeps its chats, as its last connection said. */
+  model?: ChatModel
+  /** This connection has said it (its first frame is in): calls wait for that. */
+  ready: boolean
+  readyWaiters: (() => void)[]
+  /** Runs while an open connection hasn't said where its chats are. */
+  silence?: ReturnType<typeof setTimeout>
+  /** The translation for a Hermes whose gateway keeps its chats. */
+  wire?: GatewayWire
+  /** On a Hermes that keeps its chats the old way, the ones open on this connection (which they last as long as), by agent. */
+  open: Map<string, string>
+  /** A restart under way: whether the connection has gone since it was asked, and how long it has to (watchRestart). */
+  restart?: { went: boolean; grace: ReturnType<typeof setTimeout> }
 }
 
 const key = (hermes: string | null) => hermes ?? ''
+const NOT_CONNECTED = 'Not connected to Hermes'
+const LOST = 'Lost connection to Hermes'
 const links = new Map<string, Link>()
 
 type EventHandler = (event: GatewayEvent) => void
 type RequestHandler = (request: ServerRequest) => boolean | void
 type StateHandler = (state: ConnectionState, hermes: string | null) => void
+type ModelHandler = (model: ChatModel, hermes: string | null, was: ChatModel | undefined) => void
 
 const eventHandlers = new Set<EventHandler>()
 const requestHandlers = new Set<RequestHandler>()
 const stateHandlers = new Set<StateHandler>()
+const modelHandlers = new Set<ModelHandler>()
+
+/** Hand a request to the app's handlers, each in turn, until one doesn't decline. */
+function offer(req: ServerRequest) {
+  for (const handler of [...requestHandlers]) if (handler(req) !== false) return true
+  return false
+}
+
+/** One of the agent's questions on a gateway Hermes, as the request the app has always answered. */
+function promptRequest(prompt: Prompt, hermes: string | null): ServerRequest {
+  let answered = false
+  return {
+    id: prompt.id,
+    method: prompt.method,
+    params: prompt.params,
+    hermes,
+    replayed: prompt.replayed,
+    respond: (result) => {
+      if (answered) return true
+      answered = true
+      void prompt.respond(result).catch(() => {
+        // Not taken (the socket dropped): a later answer, on the next connection, still can be.
+        answered = false
+      })
+      return true
+    },
+    // Nothing to tell a gateway Hermes: a question no one answers waits, and times out there.
+    fail: () => true,
+  }
+}
 
 // ── How each is doing ───────────────────────────────────────────────────────
 
@@ -95,35 +148,45 @@ function linkTo(hermes: string | null): Link {
   if (had) return had
   const client = new JsonRpcGatewayClient({
     requestIdPrefix: 'm',
-    closedErrorMessage: 'Lost connection to Hermes',
-    notConnectedErrorMessage: 'Not connected to Hermes',
+    closedErrorMessage: LOST,
+    notConnectedErrorMessage: NOT_CONNECTED,
   })
-  const link: Link = { hermes, client, attempt: 0, timer: undefined, awayTimer: undefined, live: false }
+  const link: Link = { hermes, client, attempt: 0, timer: undefined, awayTimer: undefined, live: false, ready: false, readyWaiters: [], open: new Map() }
   links.set(key(hermes), link)
   client.onEvent((event) => {
-    const ev = event as GatewayEvent
-    ev.hermes = hermes
-    noteHome(ev.session_id, hermes)
-    noteAnswer(hermes, ev.payload)
-    for (const handler of [...eventHandlers]) handler(ev)
+    if (event.type === 'gateway.ready') settleModel(link, chatModelOf(event.payload))
+    heard(link, (link.model === 'gateway' && link.wire ? link.wire.event(event) : event) as GatewayEvent | null)
   })
   client.onRequest((request) => {
     const req = request as ServerRequest
     req.hermes = hermes
     noteHome((req.params as { session_id?: unknown } | undefined)?.session_id, hermes)
-    // As the client does it: each in turn, until one doesn't decline.
-    for (const handler of [...requestHandlers]) if (handler(req) !== false) return true
-    return false
+    return offer(req)
   })
   client.onState((state) => {
     // (The client itself announces that we answer approvals and questions.)
     const set = (change: Partial<LinkState>) =>
       useLinks.setState((all) => ({ [key(hermes)]: { ...(all[key(hermes)] ?? IDLE), ...change } }))
+    // A new connection says again where the chats are; until it has, calls wait.
+    clearTimeout(link.silence)
+    link.silence = undefined
+    if (state !== 'open') {
+      link.ready = false
+      link.wire?.dropped()
+      link.open.clear()
+    } else if (!link.ready) {
+      // Every Hermes says it at once; one that stays silent is one from before there was anything to say.
+      link.silence = setTimeout(() => settleModel(link, link.model ?? 'legacy'), READY_WAIT_MS)
+    }
+    if (state !== 'open' && link.restart) link.restart.went = true
     if (state === 'open') {
       clearTimeout(link.awayTimer)
       link.awayTimer = undefined
       set({ state, everOpened: true, away: false })
     } else {
+      // Just dropped: a restart Murmur's server knows of, maybe (one this page asked for is noted already).
+      if (useLinks.getState()[key(hermes)]?.state === 'open' && state !== 'idle' && link.live && !isRestarting(hermes))
+        void readRestarts()
       set({ state })
       if (state !== 'idle' && link.live) {
         link.awayTimer ??= setTimeout(() => {
@@ -136,6 +199,63 @@ function linkTo(hermes: string | null): Link {
     for (const handler of [...stateHandlers]) handler(state, hermes)
   })
   return link
+}
+
+/** An event from a Hermes, as Murmur reads it, to everything listening. */
+function heard(link: Link, ev: GatewayEvent | null) {
+  if (!ev) return
+  ev.hermes = link.hermes
+  noteHome(ev.session_id, link.hermes)
+  noteAnswer(link.hermes, ev.payload)
+  for (const handler of [...eventHandlers]) handler(ev)
+}
+
+/** What this connection's first frame said: where the chats are. A change (a restart into the other kind) is told. */
+function settleModel(link: Link, model: ChatModel) {
+  clearTimeout(link.silence)
+  link.silence = undefined
+  const was = link.model
+  link.model = model
+  if (model === 'gateway' && (!link.wire || was !== 'gateway')) {
+    link.wire = gatewayWire(
+      (method, params, timeoutMs) => link.client.request(method, params, timeoutMs),
+      {
+        prompt: (prompt) => void offer(promptRequest(prompt, link.hermes)),
+        event: (ev) => heard(link, ev as GatewayEvent),
+        again: async (e) => {
+          const message = e instanceof Error ? e.message : ''
+          if (!message.startsWith(LOST) && message !== NOT_CONNECTED) return false
+          await whenRestarted(link.hermes)
+          await whenReady(link)
+          return true
+        },
+      },
+    )
+  }
+  if (model === 'legacy') link.wire = undefined
+  link.ready = true
+  // Back, and talking: a restart from before now is over. (Not merely open: where Hermes keeps its
+  // dashboard apart, the connection opens again at once and stays silent until Hermes is back.)
+  noteOpened(link.hermes)
+  for (const resolve of link.readyWaiters.splice(0)) resolve()
+  if (was !== model) for (const handler of [...modelHandlers]) handler(model, link.hermes, was)
+}
+
+/** Until the connection has said where the chats are (a call waits across a redial for the next one to say it). */
+function whenReady(link: Link): Promise<void> {
+  if (link.ready) return Promise.resolve()
+  return new Promise((resolve) => link.readyWaiters.push(resolve))
+}
+
+/** Where a Hermes keeps its chats, as its connection last said (undefined until one has). */
+export const chatModel = (hermes: string | null = firstHermes()): ChatModel | undefined => links.get(key(hermes))?.model
+
+/** The gateway translation for a Hermes that keeps its chats in its gateway, once its connection has said so. */
+export async function wireOf(hermes: string | null = firstHermes()): Promise<GatewayWire | undefined> {
+  const link = linkTo(hermes)
+  await whenOpen(hermes)
+  await whenReady(link)
+  return link.model === 'gateway' ? link.wire : undefined
 }
 
 async function dial(link: Link) {
@@ -253,19 +373,74 @@ export function stopGateway() {
   for (const link of links.values()) hangUp(link)
 }
 
-/** Resolves once the socket to a Hermes is open (immediately if it already is). */
+/**
+ * A Hermes the app doesn't have: once the server has named them, the stand-in
+ * for "the first" from before it had (instance.ts), or one that's been removed.
+ * Its socket is never dialed.
+ */
+const unlisted = (hermes: string | null) => hermesIds().length > 0 && !hermesIds().includes(hermes ?? '')
+
+/**
+ * Resolves once the socket to a Hermes is open (immediately if it already is).
+ * Fails for a Hermes the app doesn't have, or stops having while this waits:
+ * no socket will open, and waiting would be for ever.
+ */
 export function whenOpen(hermes: string | null = firstHermes()): Promise<void> {
+  if (unlisted(hermes)) return Promise.reject(new Error(NOT_CONNECTED))
   const link = linkTo(hermes)
   if (link.client.connectionState === 'open') return Promise.resolve()
-  return new Promise((resolve) => {
-    const off = link.client.onState((state) => {
-      if (state === 'open') {
-        off()
-        resolve()
-      }
-    })
+  return new Promise((resolve, reject) => {
+    const settle = (error?: Error) => {
+      offState()
+      offList()
+      if (error) reject(error)
+      else resolve()
+    }
+    const offState = link.client.onState((state) => state === 'open' && settle())
+    const offList = onHermesIds(() => unlisted(hermes) && settle(new Error(NOT_CONNECTED)))
   })
 }
+
+/**
+ * Open, and past any restart under way: one asked for (restarts.ts) takes the connection down a
+ * second or two later, so until it's gone and back, a message sent would be cut off with it.
+ */
+export function whenRestarted(hermes: string | null = firstHermes()): Promise<void> {
+  if (!isRestarting(hermes)) return whenOpen(hermes)
+  linkTo(hermes)
+  return new Promise<void>((resolve) => {
+    const off = onRestarts(() => {
+      if (isRestarting(hermes)) return
+      off()
+      resolve()
+    })
+  }).then(() => whenOpen(hermes))
+}
+
+/** How long a restart has to take the connection down before it's taken not to (Hermes 1.0: 1.3–2.1 s). */
+export const RESTART_GRACE_MS = 8000
+
+/**
+ * A restart under way is over once the connection is back and talking (settleModel). One that
+ * leaves it up and talking for `RESTART_GRACE_MS` left it be (Hermes refused, or restarted without
+ * dropping this page): it isn't waited on, nor said to be happening.
+ */
+function watchRestart(link: Link) {
+  if (!isRestarting(link.hermes)) {
+    clearTimeout(link.restart?.grace)
+    link.restart = undefined
+    return
+  }
+  if (link.restart) return
+  const restart = {
+    went: false,
+    grace: setTimeout(() => {
+      if (!restart.went && link.ready && link.client.connectionState === 'open') endRestart(link.hermes)
+    }, RESTART_GRACE_MS),
+  }
+  link.restart = restart
+}
+onRestarts(() => links.forEach(watchRestart))
 
 /**
  * Every Hermes's socket as one: 'open' while any is, 'down' while none is and
@@ -284,7 +459,7 @@ export const isOpen = (hermes: string | null) => linkTo(hermes).client.connectio
 export function openSoon(hermes: string | null, ms: number): Promise<boolean> {
   if (hermes && benched.has(hermes)) return Promise.resolve(false)
   if (linkTo(hermes).client.connectionState === 'open') return Promise.resolve(true)
-  return Promise.race([whenOpen(hermes).then(() => true), new Promise<boolean>((resolve) => setTimeout(() => resolve(false), ms))])
+  return Promise.race([whenOpen(hermes).then(() => true, () => false), new Promise<boolean>((resolve) => setTimeout(() => resolve(false), ms))])
 }
 
 /**
@@ -300,10 +475,26 @@ export async function rpc<T = Record<string, unknown>>(
 ) {
   const to = routeCall(method, params, on)
   await whenOpen(to.hermes)
-  const result = await linkTo(to.hermes).client.request<T>(method, to.params, timeoutMs)
+  const link = linkTo(to.hermes)
+  await whenReady(link)
+  const wire = link.model === 'gateway' ? link.wire : undefined
+  const result = wire ? await wire.call<T>(method, to.params, timeoutMs) : await link.client.request<T>(method, to.params, timeoutMs)
   noteAnswer(to.hermes, result)
+  if (!wire) noteOpen(link, method, to.params, result)
   return result
 }
+
+/** Keeps which chats are open on an old-style connection, and whose. */
+function noteOpen(link: Link, method: string, params: Record<string, unknown>, result: unknown) {
+  const id = (result as { session_id?: unknown } | undefined)?.session_id
+  if ((method === 'session.create' || method === 'session.resume') && typeof id === 'string')
+    link.open.set(id, typeof params.profile === 'string' ? params.profile : 'default')
+  if (method === 'session.close' && typeof params.session_id === 'string') link.open.delete(params.session_id)
+}
+
+/** The chats of an agent (by its name on that Hermes) open on a Hermes that keeps its chats the old way. */
+export const openChats = (hermes: string | null, profile: string) =>
+  [...linkTo(hermes).open].flatMap(([id, whose]) => (whose === profile ? [id] : []))
 
 /** Every Hermes's socket as one. */
 export const gateway = {
@@ -329,6 +520,11 @@ export const gateway = {
   onState(handler: StateHandler) {
     stateHandlers.add(handler)
     return () => void stateHandlers.delete(handler)
+  },
+  /** A Hermes saying where it keeps its chats: the first time, and whenever that changes (it restarted the other way). */
+  onModel(handler: ModelHandler) {
+    modelHandlers.add(handler)
+    return () => void modelHandlers.delete(handler)
   },
   /** How the socket to one Hermes is doing right now (the first, unless named). */
   stateOf(hermes: string | null = firstHermes()): ConnectionState {

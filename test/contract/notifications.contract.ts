@@ -8,8 +8,9 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { openSocket, type HermesSocket } from '../../server/socket.ts'
 import { createWatcher, type Moment } from '../../server/watch.ts'
-import { agentName, api, connect, MURMUR, newChat, q, removeAgent, sleep, turn, type Socket } from './client'
+import { agentName, api, connect, GATEWAY, MURMUR, newChat, q, removeAgent, sleep, turn, type Socket } from './client'
 import { toolsTag } from './fake-model'
+import { copyChat } from '@/state/chats'
 
 const agent = agentName('notify')
 const p = q(agent)
@@ -84,7 +85,8 @@ describe('a chat', () => {
     expect(note.body).toBe('That was quick.')
 
     // Once nobody has had it open for a while, Hermes lets the chat go; opened again, it's back in the list.
-    for (const deadline = Date.now() + 60_000; ; await sleep(1000)) {
+    // (A gateway Hermes keeps every chat it has: there it's only opened again.)
+    for (const deadline = Date.now() + 60_000; !GATEWAY; await sleep(1000)) {
       const { sessions } = await server.call<{ sessions: { id: string }[] }>('session.active_list')
       if (!sessions.some((s) => s.id === runtime)) break
       if (Date.now() > deadline) throw new Error('Hermes kept the chat')
@@ -92,7 +94,8 @@ describe('a chat', () => {
     await watch.chats()
     const back = await connect()
     const resumed = await back.request<{ session_id: string }>('session.resume', { session_id: stored, profile: 'default', source: 'desktop', omit_messages: true, lazy: true })
-    expect(resumed.session_id).not.toBe(runtime)
+    if (GATEWAY) expect(resumed.session_id).toBe(stored)
+    else expect(resumed.session_id).not.toBe(runtime)
     await watch.chats()
     expect(moments).toHaveLength(1)
     back.close()
@@ -114,18 +117,33 @@ describe('a chat', () => {
     const ask = await until(watch.chats, () => told('ask', `murmur:chat:${stored}`))
     expect(ask).toEqual({
       kind: 'ask',
-      key: expect.stringMatching(/^srq-/),
+      // The question's own id (a gateway's prompt id; the dashboard's server request id).
+      key: GATEWAY ? expect.any(String) : expect.stringMatching(/^srq-/),
       note: { title: 'Hermes', body: 'Wants to run “rm -rf /opt/data/contract-notify”', tag: `murmur:chat:${stored}`, href: `/chat/default/${stored}` },
     })
     // Looked at again, it's the same question: told once.
     await watch.chats()
     expect(moments.filter((m) => m.kind === 'ask')).toHaveLength(1)
+    // Murmur's server restarted: a new connection and a new watcher find the same question, by the same key,
+    // which is how it's told once across the restart (server/notifications.ts keeps whom it told).
+    const again = await new Promise<HermesSocket>((open) => {
+      const socket = openSocket({ socketUrl: async () => new URL('/hermes/api/ws', MURMUR.replace(/^http/, 'ws')) }, { onOpen: () => open(socket) })
+    })
+    try {
+      const restarted: Moment[] = []
+      const after = createWatcher({ call: again.call, get: (path) => api.get(path).catch(() => null), tell: (m) => void restarted.push(m) })
+      await after.chats()
+      const found = await until(after.chats, () => restarted.find((m) => m.kind === 'ask'))
+      expect(found).toMatchObject({ kind: 'ask', key: ask.key })
+    } finally {
+      again.close()
+    }
 
     // The person opens the chat the way the app does, and answers the question still waiting.
     const back = await connect((r) => (r.method === 'approval' ? { choice: 'deny' } : undefined))
     await back.request('session.resume', { session_id: stored, profile: 'default', source: 'desktop', omit_messages: true, lazy: true })
     expect((await back.serverRequest('approval')).id).toBe(ask.key)
-    expect(await until(watch.chats, () => told('answered'))).toEqual({ kind: 'answered', key: ask.key })
+    expect(await until(watch.chats, () => told('answered'))).toMatchObject({ kind: 'answered', key: ask.key })
     back.close()
   })
 })
@@ -160,14 +178,49 @@ describe('a routine', () => {
     const { note } = await until(watch.runs, () => told('note'))
     const run = note.tag.replace('murmur:chat:', '')
 
-    // The person opens the run and asks a follow-up, the way the app does, then closes it.
+    // The person opens the run and asks a follow-up, the way the app does, then closes it. A gateway
+    // Hermes keeps a run as it ran, so there the app carries it on in a chat of its own first.
     moments = []
+    const chat = GATEWAY ? (await copyChat(run, agent, undefined, { run: true })).id : run
     const app = await connect()
-    const { session_id } = await app.request<{ session_id: string }>('session.resume', { session_id: run, profile: agent, source: 'desktop', omit_messages: true, lazy: true })
+    const { session_id } = await app.request<{ session_id: string }>('session.resume', { session_id: chat, profile: agent, source: 'desktop', omit_messages: true, lazy: true })
     await app.request('prompt.submit', { session_id, text: 'Clear by six? [[slow: 150]] [[say: Yes, by half five.]]', profile: agent })
     app.close()
-    const reply = await until(watch.chats, () => told('note', `murmur:chat:${run}`))
-    expect(reply.note).toMatchObject({ body: 'Yes, by half five.', href: `/chat/${agent}/${run}` })
+    const reply = await until(watch.chats, () => told('note', `murmur:chat:${chat}`))
+    expect(reply.note).toMatchObject({ body: 'Yes, by half five.', href: `/chat/${agent}/${chat}` })
+  })
+
+  it.runIf(GATEWAY)('keeps a run as it ran on a gateway Hermes, and a run carried on is a chat', async () => {
+    const watch = watcher()
+    await watch.runs()
+    const weather = await create('Forecast', 'Check the forecast [[say: Sun till noon.]]')
+    await api.post(job(weather.id, 'trigger'))
+    const { note } = await until(watch.runs, () => told('note'))
+    const run = note.tag.replace('murmur:chat:', '')
+
+    // A message sent into the run isn't run: Hermes says it belongs to its routine (which is why the app carries it on).
+    const app = await connect()
+    const into = await app.request<{ session_id: string }>('session.resume', { session_id: run, profile: agent, omit_messages: true })
+    await app.request('prompt.submit', { session_id: into.session_id, text: 'Sun after noon? [[say: Clouds.]]', profile: agent })
+    expect((await app.event('message.complete', into.session_id)).payload).toMatchObject({ error_surface: { code: 'cron_session_read_only' } })
+
+    // Carried on, it's a chat: everything the run found comes too, and the agent hears it as one, not as the routine.
+    const copy = (await copyChat(run, agent, undefined, { run: true })).id
+    const opened = await app.request<{ session_id: string }>('session.resume', { session_id: copy, profile: agent, omit_messages: true })
+    await app.request('prompt.submit', { session_id: opened.session_id, text: 'And after? [[say: Clouds by three.]]', profile: agent })
+    expect((await app.event('message.complete', opened.session_id)).payload).toMatchObject({ text: 'Clouds by three.' })
+    app.close()
+    const kept = await api.get<{ source?: string; system_prompt?: string; messages?: { role: string; content?: string }[] }>(
+      `/api/sessions/${copy}/export?${q(agent)}`,
+    )
+    expect(kept.source).not.toBe('cron')
+    expect(kept.messages?.map((m) => [m.role, m.content])).toEqual([
+      ['user', expect.stringContaining('Check the forecast')],
+      ['assistant', 'Sun till noon.'],
+      ['user', 'And after? [[say: Clouds by three.]]'],
+      ['assistant', 'Clouds by three.'],
+    ])
+    expect(kept.system_prompt).not.toContain('scheduled cron job')
   })
 })
 
@@ -224,6 +277,6 @@ describe('a group', () => {
       choice: 'deny',
       request_id: action.request_id ?? action.approval?.request_id,
     })
-    expect(await until(watch.groups, () => told('answered'))).toEqual({ kind: 'answered', key: ask.key })
+    expect(await until(watch.groups, () => told('answered'))).toMatchObject({ kind: 'answered', key: ask.key })
   })
 })

@@ -8,6 +8,7 @@ import { promisify } from 'node:util'
 import { afterAll, beforeAll, describe, expect, inject, it } from 'vitest'
 import {
   along,
+  deliversElsewhere,
   failingOf,
   failureIn,
   findingIn,
@@ -27,13 +28,15 @@ import {
 import { parseSchedule, toSchedule, WEEKDAYS, type When } from '@/features/routines/schedule'
 import { startGateway as openSocket, stopGateway as closeSocket } from '@/hermes/gateway'
 import { startGateway } from '@/state/hermes-gateway'
-import { chatOfRoutine, fetchRoutineRuns, fetchRunResult, reportHere, runOf } from '@/state/routines'
+import { chatOfRoutine, deleteRoutine, fetchRoutineRuns, fetchRunResult, reportHere, runOf, runRoutineNow, type Routine } from '@/state/routines'
+import { reload } from '@/state/apps'
+import { shotOf } from '@/features/machine/shots'
 import { clearUnread } from '@/state/chats'
 import { isUnread, useSeen } from '@/state/seen'
 import { placeLastChats, toAgent, type Profile } from '@/state/agents'
 import { parseUserMessage } from '@/features/media/parse'
-import { agentName, api, connect, modelRequests, newChat, q, removeAgent, sleep, turn, type Socket } from './client'
-import { toolsTag } from './fake-model'
+import { GATEWAY, agentName, api, connect, modelRequests, newChat, q, removeAgent, sleep, turn, type Socket } from './client'
+import { toolsTag, UMBREL_KEY, UMBREL_MACHINE } from './fake-model'
 
 const agent = agentName('routines')
 const p = q(agent)
@@ -81,8 +84,8 @@ async function create(name: string, prompt: string, schedule = 'every 1h') {
   return made
 }
 
-/** Runs it now. Hermes answers once the run is over. */
-const trigger = (id: string) => api.post<Job>(job(id, 'trigger'))
+/** Runs it now, as Murmur does: done once the run is over, which a 1.0 gateway answers before. */
+const trigger = async (id: string) => (await runRoutineNow({ id, agentId: agent })) as Job
 const runs = async (id: string) => (await api.get<{ runs: Run[] }>(`${job(id, 'runs')}&limit=50`)).runs
 const messages = async (session: string, limit = 20) =>
   (await api.get<{ messages: Message[] }>(`/api/sessions/${session}/messages?${p}&order=latest&limit=${limit}`)).messages
@@ -271,6 +274,8 @@ describe('a run', () => {
   it('stays finished when opened, and reopens when replied to', async () => {
     const resumed = await socket.request('session.resume', { session_id: first.id, profile: agent, source: 'desktop', omit_messages: true, lazy: true })
     expect((await runs(chatty.id)).find((r) => r.id === first.id)).toMatchObject({ end_reason: 'cron_complete' })
+    // A gateway Hermes keeps a run as it ran: a reply carries it on in a chat (notifications.contract.ts).
+    if (GATEWAY) return
 
     await turn(socket, resumed.session_id, 'Thanks [[say: Any time]]', agent)
     expect((await runs(chatty.id)).find((r) => r.id === first.id)).toMatchObject({ end_reason: null, ended_at: null, message_count: 4 })
@@ -372,7 +377,9 @@ describe('a routine an agent sets up in a chat', () => {
 
   it('reports to the chat Murmur notes for it, through its runs, and keeps its schedule', async () => {
     const was = await api.get<Job>(job(made))
-    expect(was.deliver).toBe('local')
+    // Saved only; from Hermes 1.0, filed in its Inbox, which keeps the run itself just the same.
+    expect(['local', 'inbox']).toContain(was.deliver)
+    expect(deliversElsewhere(was.deliver)).toBe(false)
     // The app's own note of it, made once: a second chat doesn't take it over.
     expect(await reportHere(agent, made, chat.stored)).toBe(true)
     expect(await reportHere(agent, made, 'another-chat')).toBe(false)
@@ -445,4 +452,39 @@ describe('a failed run', () => {
     expect(failingOf(await api.get(job(made.id)))).toMatchObject({ times: 1, why: 'The Gmail sign-in expired.' })
     await api.delete(job(made.id))
   })
+})
+
+describe('a routine removed while it runs', () => {
+  // Hermes 1.0 stops a removed routine's run on the thread it ran on, also once the run is over, and
+  // its stop outlived that thread: the next thread given the ended one's number started out stopped. So
+  // a step of any agent's, seconds or hours later, failed at once, an app's with "MCP call interrupted:
+  // user sent a new message" (patch-umbrel-thread-interrupts in the Hermes image keeps a stop with its thread).
+  const server = 'umbrel'
+  beforeAll(async () => {
+    const url = `${inject('model').forHermes.replace(/\/v1$/, '')}/mcp/umbrel`
+    await api.post(`/api/mcp/servers?${p}`, { name: server, url, auth: 'header', bearer_token: UMBREL_KEY, profile: agent })
+    await api.put(`/api/config?${p}`, { config: { mcp_servers: { [server]: { trust: 'full' } } } })
+    await reload(agent)
+  })
+  afterAll(() => api.call('DELETE', `/api/mcp/servers/${server}?${p}`).catch(() => {}))
+
+  it('leaves the agent’s steps after it alone', async () => {
+    const look = `[[tool: tool_call ${JSON.stringify({ calls: [{ name: `mcp__${server}__get_machine_screenshot`, arguments: { machineId: UMBREL_MACHINE } }] })}]]`
+    const missed: string[] = []
+    for (let round = 0; round < 3; round++) {
+      const made: Job[] = []
+      for (let i = 0; i < 3; i++) made.push(await create(`Removed ${round}.${i}`, 'Look [[slow: 150]] [[say: Nothing new today, nothing at all]]'))
+      await Promise.all(made.map((r) => api.post(job(r.id, 'trigger'))))
+      await sleep(300)
+      // Removed from the routines screen, as Murmur removes one.
+      await Promise.all(made.map((r) => deleteRoutine({ id: r.id, agentId: agent } as Routine)))
+      for (let i = 0; i < 8; i++) {
+        const { runtime } = await newChat(socket, agent)
+        await turn(socket, runtime, look, agent)
+        const step = socket.of(runtime).find((e) => e.type === 'tool.complete')?.payload as { name?: string; args?: unknown; result?: unknown } | undefined
+        if (!step?.name || !shotOf(step.name, step.args, step.result)) missed.push(`round ${round}, look ${i}: ${JSON.stringify(step?.result ?? null)}`)
+      }
+    }
+    expect(missed).toEqual([])
+  }, 180_000)
 })

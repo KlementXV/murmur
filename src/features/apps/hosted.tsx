@@ -28,7 +28,7 @@ import {
   type HostedApp,
 } from '@/state/hosted-apps'
 import { AppIcon } from './app-icon'
-import { AppHeader, Heading, Link, Pair, RowStatus, ease, lift, OutLink } from './parts'
+import { AppHeader, FINISH_THERE, Heading, Link, Pair, RowStatus, SIGN_IN_OPENS, ease, lift, OutLink } from './parts'
 
 // Apps connected through Nous Research, the makers of Hermes (state/hosted-apps.ts):
 // Slack, Asana, Box and the rest that Hermes can't sign in to itself. Nous
@@ -293,6 +293,11 @@ function Connecting({
     if (done && !landed.current) haptic('success')
     landed.current = done
   }, [done])
+  // The moment it didn't.
+  const failed = phase === 'failed'
+  useEffect(() => {
+    if (failed) haptic('warning')
+  }, [failed])
 
   return (
     <div className="pb-1">
@@ -309,7 +314,7 @@ function Connecting({
           {phase === 'starting' && (
             <>
               <Heading title={`Connecting ${app.name}`}>
-                {isDesktop ? 'Its sign-in opens in your browser.' : 'Its sign-in opens in a new tab.'}
+                {isDesktop ? 'Its sign-in opens in your browser.' : SIGN_IN_OPENS}
               </Heading>
               <div className="mt-7 grid place-items-center">
                 <Spinner />
@@ -332,7 +337,7 @@ function Connecting({
           {(phase === 'signing-in' || phase === 'blocked') && (
             <>
               <Heading title={`Sign in to ${app.name}`}>
-                {phase === 'blocked' ? `Then ${agent.name} can use it.` : `Finish in the new tab, and ${agent.name} can use it.`}
+                {phase === 'blocked' ? `Then ${agent.name} can use it.` : `${FINISH_THERE}, and ${agent.name} can use it.`}
               </Heading>
               <div className="mt-7 grid gap-2">
                 <Button

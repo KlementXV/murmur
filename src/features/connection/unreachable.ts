@@ -5,7 +5,9 @@
 // this device is offline or Murmur itself can't be reached (state/reach.ts):
 // no one server is to blame.
 
+import { isBuiltinHermes } from '@/features/connection/describe'
 import { useAway } from '@/hermes/gateway'
+import { useRestarting } from '@/hermes/restarts'
 import { troubleOf, useServer, useSeveral } from '@/state/connection'
 import { useAway as useAwayAll } from '@/state/reach'
 
@@ -13,13 +15,16 @@ import { useAway as useAwayAll } from '@/state/reach'
 export function useUnreachable(hermes: string | null | undefined): string | undefined {
   const several = useSeveral()
   const away = useAway(hermes)
+  const restarting = useRestarting(hermes)
   const all = useAwayAll()
   const server = useServer(hermes)
   if (!several || all === 'offline' || all === 'murmur') return undefined
-  const name = server?.name ?? 'its server'
+  const name = isBuiltinHermes(server) ? 'Built-in Hermes' : (server?.name ?? 'its server')
   // One the app can't use as it is isn't dialed: said for as long as it's so.
   const trouble = troubleOf(server)
   if (trouble === 'outdated') return `${name} needs an update`
   if (trouble === 'sign-in') return `${name} needs signing in`
+  // Restarting from the moment it's asked, whether or not its connection has gone yet.
+  if (restarting) return `${name} is restarting`
   return away ? `Can’t reach ${name}` : undefined
 }

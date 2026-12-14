@@ -19,9 +19,14 @@
 //                          never a favicon service (site-icons.ts).
 //   /murmur/voice/check-key → tries a voice's new API key on the service itself
 //                          before it replaces one that works (voice-keys.ts).
+//   /murmur/anywhere     → reaching this Murmur from away from home: on or off,
+//                          and the phones that may come in (anywhere.ts).
+//   /murmur/news         → the last release whose "What's new" was seen here, kept
+//                          once per Murmur rather than per browser (news.ts).
 //   everything else      → the built web app, with SPA fallback.
 //
 // No dependencies: node:http for serving, raw sockets for WebSocket upgrades.
+// (One optional library, for Anywhere alone, loaded only once that's wanted.)
 // This file starts it with settings from the environment; app.ts is the server.
 
 import { accessRequired } from './access.ts'
@@ -30,7 +35,26 @@ import { builtinConfig, dataDir, decided } from './config.ts'
 import { firstTarget } from './connection.ts'
 import { setupSettled } from './setup.ts'
 
-const { port } = await startServer()
+const { port, close } = await startServer()
+let shuttingDown = false
+for (const signal of ['SIGINT', 'SIGTERM'] as const) {
+  process.on(signal, () => {
+    if (shuttingDown) return
+    shuttingDown = true
+    const hard = setTimeout(() => process.exit(1), 5000)
+    hard.unref?.()
+    void close().then(
+      () => {
+        clearTimeout(hard)
+        process.exit(0)
+      },
+      () => {
+        clearTimeout(hard)
+        process.exit(1)
+      },
+    )
+  })
+}
 // An update's first start may still be settling on the Hermes it used before.
 await setupSettled()
 const target = firstTarget()

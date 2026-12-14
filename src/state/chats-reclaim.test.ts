@@ -16,12 +16,13 @@ vi.mock('@/hermes/rest', () => ({ api: { get: (path: string) => get(path) }, Her
 vi.mock('@/hermes/gateway', () => ({
   gateway: {
     onEvent: (fn: (ev: GatewayEvent) => void) => events.push(fn),
-    onRequest: () => {},
+    onRequest: () => {}, onModel: () => {},
     onState: (fn: (state: string) => void) => states.push(fn),
   },
   rpc: vi.fn(async (method: string) => (method === 'session.resume' ? resume() : {})),
   useConnection: Object.assign(() => undefined, { getState: () => ({ state: 'open' }) }),
   whenOpen: async () => {},
+  whenRestarted: async () => {},
 }))
 vi.stubGlobal('document', { cookie: '', addEventListener: () => {}, visibilityState: 'visible' })
 vi.stubGlobal('window', {

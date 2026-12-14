@@ -32,10 +32,18 @@ import { useSettingsHermes } from '@/features/connection/scope'
 import { useTheme, type ThemePref } from '@/features/settings/theme'
 import { useTextSize, type TextSize } from '@/features/settings/text-size'
 import { NotificationsSetting } from '@/features/notifications/notify'
-import { AgentsIcon, ImportIcon, ModelsIcon, ServerIcon, SignOutIcon } from '@/ui/icons'
+import { ThisDeviceSetting } from '@/features/native/setting'
+import { AnywhereSection } from '@/features/anywhere/anywhere-section'
+import { anywhereDetail } from '@/features/anywhere/words'
+import { devicesShown } from '@/features/get-app/where'
+import { useAnywhere } from '@/state/anywhere'
+import { AgentsIcon, DevicesIcon, ImportIcon, ModelsIcon, ServerIcon, SignOutIcon } from '@/ui/icons'
 import { Waveform } from '@/features/talk/call-button'
 import { VoiceSheet } from '@/features/talk/voice-sheet'
 import { useVoice, voiceName } from '@/features/talk/voice-setup'
+import { useLocalPlace } from '@/features/talk/voice-place'
+import { useReplay } from '@/features/whats-new/whats-new'
+import { whatsNewWords } from '@/features/whats-new/words'
 
 // Settings, the Apple way: a short list of sections, each its own page.
 
@@ -51,6 +59,8 @@ const SECTIONS = {
   agents: { title: 'Agents', body: AgentsSection },
   // Where Hermes runs. Not "Hermes": that's also the main agent's name, right above it.
   hermes: { title: 'Server', body: HermesSection },
+  // Using Murmur away from home, from its own app (iPhone or Android).
+  devices: { title: 'Devices', body: AnywhereSection },
   umbrel: { title: 'Umbrel', body: UmbrelSection },
   about: { title: 'About', body: AboutSection },
 } as const
@@ -60,7 +70,9 @@ type Section = keyof typeof SECTIONS
 export function SettingsScreen({ section }: { section?: string }) {
   const [, navigate] = useLocation()
   const wide = useIsWide()
-  const top = section && section in SECTIONS ? (section as Section) : null
+  // (Devices went by another name once: a link kept from then still opens it.)
+  const named = section === 'anywhere' ? 'devices' : section
+  const top = named && named in SECTIONS ? (named as Section) : null
   // Agents made elsewhere get the same picture setting as the main agent.
   usePicturesSync(useAgentsAsTheyAre()?.map((a) => a.id))
 
@@ -101,6 +113,7 @@ function Root() {
   const several = useSeveral()
   const main = mainAgent(agents) ?? agents?.find((a) => a.isDefault)
   const voice = useVoice(main?.id).data
+  const voicePlace = useLocalPlace(main?.id)
   const [voiceOpen, setVoiceOpen] = useState(false)
   const connection = useHermesConnection().connection
   const session = useMurmurSession()
@@ -108,6 +121,7 @@ function Root() {
   const onUmbrel = useHermesOnUmbrel().data === true
   const umbrelHermes = useUmbrelHermes()
   const umbrel = useUmbrelMcp(agents?.filter((a) => hermesOf(a.id) === umbrelHermes).map((a) => a.id), onUmbrel)
+  const anywhere = useAnywhere().data
 
   return (
     <>
@@ -155,7 +169,7 @@ function Root() {
               </Tile>
             }
             title="Voice"
-            detail={voice ? voiceName(voice) : undefined}
+            detail={voice ? voiceName(voice, voicePlace) : undefined}
             chevron
             onClick={() => setVoiceOpen(true)}
           />
@@ -188,6 +202,19 @@ function Root() {
           chevron
           onClick={() => navigate('/settings/hermes')}
         />
+        {devicesShown(anywhere) && (
+          <ListRow
+            icon={
+              <Tile>
+                <DevicesIcon size={19} />
+              </Tile>
+            }
+            title="Devices"
+            detail={anywhereDetail(anywhere)}
+            chevron
+            onClick={() => navigate('/settings/devices')}
+          />
+        )}
         {onUmbrel && (
           <ListRow
             icon={
@@ -207,6 +234,9 @@ function Root() {
       <Appearance />
 
       <NotificationsSetting />
+
+      {/* In Murmur's own app (iPhone or Android): which Murmur this device opens. */}
+      <ThisDeviceSetting />
 
       {session.session?.required && (
         <ListGroup>
@@ -315,6 +345,8 @@ function AboutSection() {
   const hermesAgent = isUmbrelHermes(current)
   const conn = useConnection()
   const where = useWhereChatsLive()
+  // What the last update brought, shown again: only where there's a release with something to show here.
+  const replay = useReplay()
   const status =
     conn.state === 'open'
       ? { label: 'Connected', tone: 'success' as const }
@@ -383,6 +415,7 @@ function AboutSection() {
           </>
         }
       >
+        {replay && <ListRow title={whatsNewWords.row} chevron onClick={replay} />}
         <LinkRow href={HELP_URL} title="Get help" />
         <LinkRow href={SOURCE_URL} title="Open source" detail="MIT" />
         <LinkRow href="https://huggingface.co/kyutai/pocket-tts" title="Pocket TTS by Kyutai" detail="CC BY 4.0" />

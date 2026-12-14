@@ -19,7 +19,6 @@ import {
   chooseVoice,
   deviceLanguage,
   hearSample,
-  localPlace,
   pickVoice,
   removeVoiceKey,
   sampleVoice,
@@ -30,6 +29,8 @@ import {
   type VoiceChoice,
 } from './voice-setup'
 import { downloadLine, useLocalRefresh, useLocalVoice } from './local-voice'
+import { useLocalPlace } from './voice-place'
+import { haptic } from '@/lib/haptics'
 
 type Saved = keyof typeof VOICE_NAMES
 const NOTES: Record<VoiceChoice, string> = {
@@ -76,6 +77,7 @@ export function VoiceSheet({
   const refresh = useVoiceRefresh()
   const language = voice.data ? agentLanguage(voice.data) : deviceLanguage()
   const local = useLocalVoice(open ? profile : undefined, language.id)
+  const place = useLocalPlace(profile)
   const refreshLocal = useLocalRefresh()
   const [picked, setPicked] = useState<VoiceChoice>()
   const [setup, setSetup] = useState<VoiceChoice>()
@@ -166,11 +168,13 @@ export function VoiceSheet({
       try {
         await checkVoiceKey(id, key)
       } catch (e) {
+        haptic('warning')
         setFailed({ id, message: voiceSetupError(e, true, id === 'openai' ? 'OpenAI' : 'ElevenLabs'), kept: true })
         setWorking((w) => (w === id ? undefined : w))
         return
       }
     }
+    if (picked !== id) haptic('select')
     setPicked(id)
     try {
       await chooseVoice(profile, id, { key, language })
@@ -182,6 +186,7 @@ export function VoiceSheet({
       if (id === 'elevenlabs') await hearSample(profile, await say(id))
       onChosen?.(id)
     } catch (e) {
+      haptic('warning')
       setFailed({ id, message: voiceSetupError(e, !!key) })
     } finally {
       setWorking((w) => (w === id ? undefined : w))
@@ -203,7 +208,7 @@ export function VoiceSheet({
       if (!now) throw new Error('No voice')
       if (id === 'chatgpt') void refreshModels()
       if (id === 'chatgpt' && now.chatgpt === 'ready') return setFailed({ id, message: 'Still signed in, set up outside Murmur' })
-      const { to, note } = afterRemoving(id, now, picked === id, name)
+      const { to, note } = afterRemoving(id, now, picked === id, name, place)
       if (to === 'local') {
         await chooseVoice(profile, 'local', { language })
         setPicked('local')
@@ -234,7 +239,7 @@ export function VoiceSheet({
               <motion.div key={id} {...unfold} className="relative overflow-hidden">
                 <ListRow
                   className={cn(hasSaved(id) && 'pr-13')}
-                  title={id === 'local' ? `On ${localPlace(local.data)}` : VOICE_NAMES[id]}
+                  title={id === 'local' ? `On ${place}` : VOICE_NAMES[id]}
                   subtitle={
                     failed?.id === id ? (
                       failed.message
@@ -280,7 +285,7 @@ export function VoiceSheet({
                               ? 'All your agents lose your ChatGPT plan, for calls and for models, until you sign in again.'
                               : picked === id
                                 ? rows.includes('local')
-                                  ? `${name} will talk on ${localPlace(local.data)} instead.`
+                                  ? `${name} will talk on ${place} instead.`
                                   : `${name} will need another voice.`
                                 : `${name} can’t use ${VOICE_NAMES[id]} until you add a key again.`}
                           </p>

@@ -11,6 +11,7 @@ import type { Hermes } from './hermes.ts'
 import { HERMES_PARAM } from './connection.ts'
 import { accepted, sendJson } from './http.ts'
 import { sendReturnPage } from './oauth-return.ts'
+import { noteIfRestart } from './restarts.ts'
 
 const HOP_BY_HOP = new Set(['connection', 'keep-alive', 'proxy-connection', 'transfer-encoding', 'upgrade', 'te', 'trailer'])
 // Browser-side identity never reaches Hermes; Murmur speaks for the browser.
@@ -18,6 +19,18 @@ const HOP_BY_HOP = new Set(['connection', 'keep-alive', 'proxy-connection', 'tra
 // let the browser pick the client address Hermes sees.
 const STRIP = new Set(['host', 'cookie', 'origin', 'referer', 'authorization', 'x-hermes-session-token', 'forwarded', 'x-real-ip'])
 const stripped = (key: string) => HOP_BY_HOP.has(key) || STRIP.has(key) || key.startsWith('x-forwarded-')
+// Only server/anywhere.ts itself may send this header (MARK); never let Hermes spoof it.
+const ANYWHERE_MARK = 'murmur-anywhere'
+const ANYWHERE_MARK_LINE = /^murmur-anywhere\s*:/i
+const HEAD_END = Buffer.from('\r\n\r\n')
+const MAX_UPGRADE_HEAD = 32 * 1024
+/** The biggest file Hermes takes in one upload (the composer says so too). */
+export const HERMES_MAX_FILE = 100 * 1024 * 1024
+/**
+ * Upper bound on a buffered non-GET request body so a replayable upload cannot exhaust server memory:
+ * the biggest file Hermes takes, with room for the form it's sent in.
+ */
+export const MAX_PROXY_BODY = HERMES_MAX_FILE + 1024 * 1024
 
 // Hermes pages carry its session token; only files the person asked for may be markup.
 const MARKUP = /^\s*(text\/html|application\/xhtml|image\/svg|text\/xml|application\/xml)/i
@@ -36,6 +49,8 @@ function upstreamPath(hermes: Hermes, url: URL) {
   return hermes.prefix + url.pathname.replace(/^\/hermes/, '') + search
 }
 const defaultPort = (url: URL) => Number(url.port || (url.protocol === 'https:' ? 443 : 80))
+// URL keeps IPv6 brackets for the Host header. Node's socket APIs take the bare address.
+const dialHost = (url: URL) => url.hostname.replace(/^\[|\]$/g, '')
 
 function forwardHeaders(req: http.IncomingMessage, hermes: Hermes, auth: Record<string, string>) {
   const headers: http.OutgoingHttpHeaders = {}
@@ -47,7 +62,20 @@ function forwardHeaders(req: http.IncomingMessage, hermes: Hermes, auth: Record<
 
 type Pick = (req: http.IncomingMessage, url: URL) => Hermes | null
 
-export function createProxy(pick: Pick) {
+/** Removes any `murmur-anywhere` header (and any folded continuation lines) from a raw HTTP response head. */
+function stripUpgradeMark(rawHead: Buffer) {
+  const lines = rawHead.toString('latin1').split('\r\n')
+  const kept: string[] = [lines[0]]
+  let dropping = false
+  for (let i = 1; i < lines.length; i++) {
+    const line = lines[i]
+    if (!/^[ \t]/.test(line)) dropping = ANYWHERE_MARK_LINE.test(line)
+    if (!dropping) kept.push(line)
+  }
+  return Buffer.from(kept.join('\r\n'), 'latin1')
+}
+
+export function createProxy(pick: Pick, { maxBody = MAX_PROXY_BODY }: { maxBody?: number } = {}) {
   // Live sockets, with the Murmur sign-in that opened each and the Hermes they reach.
   const sockets = new Map<net.Socket, { session: string | null; hermes: Hermes }>()
 
@@ -57,11 +85,19 @@ export function createProxy(pick: Pick) {
     // Buffer the body so a request with a stale credential can be replayed once.
     let body: Buffer | undefined
     if (req.method !== 'GET' && req.method !== 'HEAD') {
+      const declared = Number(req.headers['content-length'])
+      if (Number.isFinite(declared) && declared > maxBody) return tooLarge(req, res)
       const chunks: Buffer[] = []
-      for await (const chunk of req) chunks.push(chunk as Buffer)
+      let size = 0
+      for await (const chunk of req) {
+        size += (chunk as Buffer).length
+        if (size > maxBody) return tooLarge(req, res)
+        chunks.push(chunk as Buffer)
+      }
       body = Buffer.concat(chunks)
     }
     if (!mayReadKey(url, body)) return sendJson(res, 403, { error: 'not_for_browsers' })
+    noteIfRestart(hermes.target.id, req.method, url.pathname.replace(/^\/hermes/, ''))
     const send = async (retried: boolean) => {
       let auth: Awaited<ReturnType<Hermes['restAuth']>>
       try {
@@ -73,7 +109,7 @@ export function createProxy(pick: Pick) {
       const client = hermes.url.protocol === 'https:' ? https : http
       const upstream = client.request(
         {
-          host: hermes.url.hostname,
+          host: dialHost(hermes.url),
           port: defaultPort(hermes.url),
           method: req.method,
           path: upstreamPath(hermes, url),
@@ -92,7 +128,7 @@ export function createProxy(pick: Pick) {
           }
           const headers: http.OutgoingHttpHeaders = {}
           for (const [key, value] of Object.entries(up.headers)) {
-            if (!HOP_BY_HOP.has(key) && key !== 'set-cookie') headers[key] = value
+            if (!HOP_BY_HOP.has(key) && key !== 'set-cookie' && key !== ANYWHERE_MARK) headers[key] = value
           }
           // Never let intermediaries buffer streamed responses.
           headers['x-accel-buffering'] = 'no'
@@ -151,8 +187,8 @@ export function createProxy(pick: Pick) {
     }
     const upstream =
       hermes.url.protocol === 'https:'
-        ? tls.connect({ host: hermes.url.hostname, port, servername: hermes.url.hostname }, onConnect)
-        : net.connect(port, hermes.url.hostname, onConnect)
+        ? tls.connect({ host: dialHost(hermes.url), port, servername: hermes.url.hostname }, onConnect)
+        : net.connect(port, dialHost(hermes.url), onConnect)
 
     const close = () => {
       upstream.destroy()
@@ -166,8 +202,23 @@ export function createProxy(pick: Pick) {
 
     // Look at the handshake reply before splicing: Hermes refuses a stale
     // credential with a plain HTTP 401/403, so fetch a fresh one and retry once.
-    upstream.once('data', (first: Buffer) => {
-      const status = Number(first.subarray(0, 16).toString().match(/^HTTP\/1\.[01] (\d{3})/)?.[1])
+    // Buffer until the end of the response headers so we can strip any spoofed
+    // `murmur-anywhere` header before forwarding.
+    let rawHead = Buffer.alloc(0)
+    const onHead = (chunk: Buffer) => {
+      rawHead = Buffer.concat([rawHead, chunk])
+      const end = rawHead.indexOf(HEAD_END)
+      if (end < 0) {
+        if (rawHead.length > MAX_UPGRADE_HEAD) {
+          upstream.off('data', onHead)
+          close()
+        }
+        return
+      }
+      upstream.off('data', onHead)
+      const headBytes = rawHead.subarray(0, end)
+      const rest = rawHead.subarray(end + HEAD_END.length)
+      const status = Number(headBytes.subarray(0, 16).toString('latin1').match(/^HTTP\/1\.[01] (\d{3})/)?.[1])
       if ((status === 401 || status === 403) && !retried) {
         upstream.off('close', close).off('error', close)
         client.off('close', dropUpstream).off('error', close)
@@ -175,11 +226,13 @@ export function createProxy(pick: Pick) {
         hermes.reject(auth.credential)
         return void proxyUpgrade(req, client, head, target, session, true)
       }
-      client.write(first)
+      const cleaned = stripUpgradeMark(headBytes)
+      client.write(Buffer.concat([cleaned, HEAD_END, rest]))
       upstream.pipe(client)
       client.pipe(upstream)
       if (status === 101) sockets.set(client, { session, hermes })
-    })
+    }
+    upstream.on('data', onHead)
     // Registered up front: a Hermes that hangs up without answering must not
     // leave the browser waiting.
     upstream.on('close', close)
@@ -237,6 +290,9 @@ export function mayReadKey(url: URL, body?: Buffer) {
   } catch {
     return false
   }
+  // A window ticket can be exchanged for the dashboard's session key. Only
+  // the server may mint credentials on behalf of a connected browser.
+  if (['/hermes/api/webapp/window-ticket', '/hermes/api/webapp/socket-ticket', '/hermes/api/auth/ws-ticket'].includes(path)) return false
   if (path !== '/hermes/api/env/reveal') return true
   try {
     const { key } = JSON.parse(body?.toString() ?? '') as { key?: unknown }
@@ -254,6 +310,18 @@ export function refuse(socket: net.Socket, status: number, text: string) {
 function gone(res: http.ServerResponse) {
   res.writeHead(409, { 'content-type': 'application/json', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' })
   res.end(JSON.stringify({ error: 'hermes_gone' }))
+}
+
+function tooLarge(req: http.IncomingMessage, res: http.ServerResponse) {
+  req.pause()
+  if (res.headersSent) return req.destroy()
+  res.writeHead(413, {
+    'content-type': 'application/json; charset=utf-8',
+    'cache-control': 'no-store',
+    'x-content-type-options': 'nosniff',
+    connection: 'close',
+  })
+  res.end(JSON.stringify({ error: 'payload_too_large' }), () => req.destroy())
 }
 
 function unavailable(res: http.ServerResponse, detail = 'Hermes is not responding.') {

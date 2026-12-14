@@ -19,8 +19,8 @@
 // then (a reply, a question waiting, a run, a round) is told as it would be.
 
 import { agentName, titleCase, type NamedProfile } from '../shared/agents.ts'
-import { joinNames, lastLine, liveFromLog, TERMINAL, type RoomEvent } from '../shared/groups.ts'
-import { askNote, askText, groupAskNote, groupNote, replyNote, runNote, type Note, type StoredMessage } from '../shared/notes.ts'
+import { guestName, isGuest, joinNames, lastLine, liveFromLog, TERMINAL, type RoomEvent } from '../shared/groups.ts'
+import { askNote, askText, chatTag, groupAskNote, groupNote, groupTag, replyNote, runNote, type Note, type StoredMessage } from '../shared/notes.ts'
 import {
   couldntRun,
   deliversElsewhere,
@@ -49,8 +49,16 @@ import {
 import type { Hermes } from './hermes.ts'
 import { openSocket, RpcError, type HermesEvent } from './socket.ts'
 
-/** Something to tell the person. An ask stays open (by `key`) until it's answered. */
-export type Moment = { kind: 'note'; note: Note } | { kind: 'ask'; key: string; note: Note } | { kind: 'answered'; key: string }
+/**
+ * Something to tell the person. An ask stays open (by `key`) until it's
+ * answered (`going` when the agent went on working). A turn that ended with
+ * nothing to tell is only for a Live Activity (notifications.ts).
+ */
+export type Moment =
+  | { kind: 'note'; note: Note }
+  | { kind: 'ask'; key: string; note: Note }
+  | { kind: 'answered'; key: string; going?: boolean }
+  | { kind: 'ended'; tag: string }
 
 export type WatchDeps = {
   call: <T>(method: string, params?: Record<string, unknown>) => Promise<T>
@@ -76,7 +84,14 @@ type SessionRow = {
 }
 type MessageRow = StoredMessage & { id?: number; timestamp?: number; tool_name?: string | null }
 type JobRow = Reporting & { id: string; name?: string; prompt?: string; deliver?: unknown; last_status?: unknown; last_error?: unknown; last_failure?: unknown; failure_streak?: unknown; last_run_at?: unknown }
-type WireMember = { member_id: string; profile: string; handle: string; display_name?: string }
+type WireMember = {
+  member_id: string
+  profile: string
+  handle: string
+  display_name?: string
+  /** Where Hermes runs the member's turns: a "peer" is on another Hermes. */
+  target?: { kind?: string }
+}
 type WireRoom = { room_id: string; name?: string; members: WireMember[]; latest_seq?: number }
 type PendingAction = { kind: string; task_id?: string; request_id?: string; member_id?: string; approval?: { request_id?: string } }
 
@@ -174,13 +189,25 @@ export function createWatcher({ call, get, tell, now = Date.now, pause = (ms) =>
 
   // ── Chats ─────────────────────────────────────────────────────────────────
 
-  type Live = { key: string; count: number; busy: boolean; ask?: string }
+  type Live = { key: string; count: number; busy: boolean; ask?: string; told?: number }
 
-  /** Live chats by their live id, as last seen: how many messages each held, whether it was busy, the ask it waits on. */
+  /** Live chats by their live id, as last seen: how many messages each held, whether it was busy, the ask it waits on, the reply last told. */
   const live = new Map<string, Live>()
   let looked = 0
+  /** Chats Hermes said changed since the last look. */
+  const changed = new Set<string>()
+
+  /** What Hermes says as it goes: which chats changed, for a look at them even where nothing else shows it. */
+  function heard(event: { type: string; payload?: unknown }) {
+    if (event.type !== 'sessions.changed') return
+    const changes = (event.payload as { changes?: { session_ids?: unknown }[] } | undefined)?.changes
+    for (const change of Array.isArray(changes) ? changes : [])
+      for (const id of Array.isArray(change?.session_ids) ? change.session_ids : []) if (typeof id === 'string') changed.add(id)
+  }
 
   async function chats() {
+    const touched = new Set(changed)
+    changed.clear()
     const { sessions: rows } = await call<{ sessions: LiveRow[] }>('session.active_list')
     const since = looked
     looked = now()
@@ -199,12 +226,13 @@ export function createWatcher({ call, get, tell, now = Date.now, pause = (ms) =>
       if (BUSY.has(row.status)) {
         chat.busy = true
         if (row.status === 'waiting') await asking(row.id, chat)
-        else answered(chat)
+        else answered(chat, true)
       } else if (chat.busy) {
         chat.busy = false
         await finished(chat)
-      } else if (since && (grew || (!was && count))) {
-        // A reply that came and went between looks: told if it's new since the last one.
+      } else if (since && (grew || (!was && count) || touched.has(row.id) || touched.has(row.session_key))) {
+        // A reply that came and went between looks: told if it's new since the last one. (One asked
+        // again in the place of a failed one leaves the count as it was; Hermes still says it changed.)
         await finished(chat, since)
       }
     }
@@ -219,9 +247,10 @@ export function createWatcher({ call, get, tell, now = Date.now, pause = (ms) =>
   /** Whether a chat is busy, so it's looked at often. */
   const busy = () => [...live.values()].some((chat) => chat.busy)
 
-  function answered(chat: Live) {
+  /** A question settled; `going` when the chat's working again, so the person answered it. */
+  function answered(chat: Live, going = false) {
     if (!chat.ask) return
-    tell({ kind: 'answered', key: chat.ask })
+    tell({ kind: 'answered', key: chat.ask, ...(going && { going }) })
     chat.ask = undefined
   }
 
@@ -256,9 +285,19 @@ export function createWatcher({ call, get, tell, now = Date.now, pause = (ms) =>
       // A chat opened again isn't a reply: its newest answer is older than the last look.
       const answeredAt = messages.findLast((m) => m.role === 'assistant')?.timestamp ?? 0
       if (since && answeredAt * 1000 < since - SLACK_MS) return
+      // Told once, however many ways it's seen. On a busy turn (!since), Hermes may still be saving a new reply;
+      // if none arrives across attempts, fall through and emit `ended` so Live Activities never stick on "Working...".
+      if (answeredAt && answeredAt === chat.told) {
+        if (since) return
+        continue
+      }
       const note = replyNote(await nameOf(owner.profile), { id: chat.key, profile: owner.profile }, messages)
-      if (note) return tell({ kind: 'note', note })
+      if (!note) continue
+      chat.told = answeredAt
+      return tell({ kind: 'note', note })
     }
+    // Stopped, or failed: no note, but the turn's over.
+    if (!since) tell({ kind: 'ended', tag: chatTag(chat.key) })
   }
 
   /** A routine the agent set up in this chat (one Murmur may not have seen made) reports to it. */
@@ -371,7 +410,11 @@ export function createWatcher({ call, get, tell, now = Date.now, pause = (ms) =>
     const events = await tailOf(room.room_id, seq)
     const isLive = liveFromLog(events, now())
     const roster = await Promise.all(
-      room.members.map(async (m) => ({ id: m.member_id, handle: m.handle, name: await nameOf(m.profile, m.display_name) })),
+      room.members.map(async (m) => ({
+        id: m.member_id,
+        handle: m.handle,
+        name: isGuest(m) ? guestName(m) : await nameOf(m.profile, m.display_name),
+      })),
     )
     const group = { id: room.room_id, name: room.name?.trim() || joinNames(roster.map((m) => m.name)) }
     // While a round runs, the OKs it waits on.
@@ -387,7 +430,7 @@ export function createWatcher({ call, get, tell, now = Date.now, pause = (ms) =>
     for (const key of asks) {
       if (open.has(key)) continue
       asks.delete(key)
-      tell({ kind: 'answered', key })
+      tell({ kind: 'answered', key, ...(isLive && { going: true }) })
     }
     for (const [key, action] of open) {
       if (asks.has(key)) continue
@@ -398,7 +441,7 @@ export function createWatcher({ call, get, tell, now = Date.now, pause = (ms) =>
     rooms.set(room.room_id, { seq, live: isLive, asks })
     if (known?.live && !isLive) {
       const note = groupNote({ ...group, lastLine: lastLine(events, roster) })
-      if (note) tell({ kind: 'note', note })
+      tell(note ? { kind: 'note', note } : { kind: 'ended', tag: groupTag(group.id) })
     }
   }
 
@@ -414,7 +457,7 @@ export function createWatcher({ call, get, tell, now = Date.now, pause = (ms) =>
   /** Whether a round is running somewhere, so groups are looked at often. */
   const rounds = () => [...rooms.values()].some((r) => r.live)
 
-  return { chats, busy, runs, groups, rounds }
+  return { chats, busy, runs, groups, rounds, heard }
 }
 
 /** Oldest first, in the order Hermes saved them (its ids count up; two can share a timestamp). */
@@ -470,6 +513,7 @@ export function watchHermes(hermes: Hermes, tell: (moment: Moment) => void) {
   const socket = openSocket(hermes, {
     onOpen: () => loops.forEach((l) => l.soon(0)),
     onEvent: (event: HermesEvent) => {
+      watcher.heard(event)
       if (event.type === 'sessions.changed') {
         chats.soon(300)
         groups.soon(700)

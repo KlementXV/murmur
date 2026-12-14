@@ -30,7 +30,7 @@ import {
   useOnUmbrel,
 } from '@/features/connection/hermes-connection-form'
 import { Field } from '@/features/connection/fields'
-import { hermesDetail, toneOf } from '@/features/connection/describe'
+import { hermesDetail, tokenError, toneOf } from '@/features/connection/describe'
 import { StatusDot } from '@/features/connection/fields'
 import { agentHue } from '@/features/onboarding/setup-copy'
 import { ask } from './ask'
@@ -169,7 +169,7 @@ function Suggestions({
     try {
       const result = await addFoundHermes(id)
       if (!result.ok) {
-        if (result.reason === 'failed' && result.connection.status === 'needs-login') {
+        if (result.reason === 'failed' && result.connection.status === 'needs-login' && !tokenError(result.connection)) {
           const f = setup.found.find((x) => x.id === id)
           if (f) onNeedsSignIn({ ...f, signIns: result.connection.signIns ?? f.signIns })
           return
@@ -225,6 +225,8 @@ function FoundRow({ hermes: f, busy, onAdd }: { hermes: FoundHermes; busy: boole
       <span className="font-medium text-warning">Needs an update</span>
       {f.version && ` · Hermes ${f.version}`}
     </>
+  ) : f.accessError ? (
+    `Needs access · ${f.host}`
   ) : f.needsSignIn ? (
     `${ssoOnly(f.signIns) ? 'Signs in with SSO' : 'Needs a password'} · ${f.host}`
   ) : (
@@ -301,7 +303,7 @@ function HermesRow({ hermes: c, starting, onDetails }: { hermes: KnownHermes; st
       </span>
       <span className="min-w-0 flex-1">
         <span className="block truncate text-body">{c.name}</span>
-        {/* Two lines before it clips, so "Comes with Murmur · Hermes 0.23.6" keeps its version on a phone. */}
+        {/* Two lines before it clips, so "Comes with Murmur · Hermes 1.0.2" keeps its version on a phone. */}
         <span className="line-clamp-2 block text-footnote text-pretty text-ink-2">{hermesDetail(c, { starting })}</span>
       </span>
       {/* The glyph sits inside its box; nudge it so its stroke, not its box, meets the edge. */}

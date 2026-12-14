@@ -59,15 +59,26 @@ function precompress(): Plugin {
 }
 
 /**
+ * The kinds of diagram (src/features/chat/diagram-draw.ts) agents draw most,
+ * kept on the device with the app so a chat kept there draws them offline.
+ * The others, which few people meet, come from the server the first time one
+ * does: every update would otherwise fetch them all onto every device.
+ */
+const OFFLINE_DIAGRAMS = new Set(['flowchart', 'sequence', 'class', 'state', 'er', 'pie', 'gantt', 'gitGraph', 'mindmap', 'timeline', 'journey', 'xychart', 'quadrantChart'])
+
+/**
  * Tells the service worker (public/sw.js) what this build is made of, so it
  * can keep the app on the device and open it when the server can't be reached:
- * every file but the page itself, source maps and the worker, and a version
- * that changes when any of them does. Runs before `precompress`, which
- * compresses the worker as written here.
+ * every file but the page itself, source maps, the worker and the diagram
+ * kinds left to the server (OFFLINE_DIAGRAMS), and a version that changes when
+ * any of them does. Runs before `precompress`, which compresses the worker as
+ * written here.
  */
 function keepApp(): Plugin {
   const HOLE = 'const SHELL = null'
   let outDir = 'dist'
+  /** Files only a diagram kind left to the server needs. */
+  const left = new Set<string>()
   const walk = (dir: string): string[] =>
     readdirSync(dir, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? walk(join(dir, e.name)) : [join(dir, e.name)]))
   return {
@@ -75,6 +86,29 @@ function keepApp(): Plugin {
     apply: 'build',
     configResolved(config) {
       outDir = resolve(config.root, config.build.outDir)
+    },
+    generateBundle(_, bundle) {
+      const chunks = Object.values(bundle).filter((c) => c.type === 'chunk')
+      const kindOf = (id: string | null) => /[\\/]pele[\\/]dist[\\/]esm[\\/]diagrams[\\/](\w+)\.js$/.exec(id ?? '')?.[1]
+      for (const c of chunks) {
+        const kind = kindOf(c.facadeModuleId)
+        if (kind && !OFFLINE_DIAGRAMS.has(kind)) left.add(c.fileName)
+      }
+      // Pele moved its kinds (an upgrade): say so, rather than quietly keep them all offline again.
+      if (!left.size) this.error('No Pele diagram kinds found to leave out of the offline app: has Pele moved them?')
+      // And what only those need: a file every one of whose importers is left out.
+      const importers = new Map<string, string[]>()
+      for (const c of chunks) for (const to of [...c.imports, ...c.dynamicImports]) importers.set(to, [...(importers.get(to) ?? []), c.fileName])
+      for (let more = true; more; ) {
+        more = false
+        for (const c of chunks) {
+          const by = importers.get(c.fileName)
+          if (!left.has(c.fileName) && by?.length && by.every((f) => left.has(f))) {
+            left.add(c.fileName)
+            more = true
+          }
+        }
+      }
     },
     closeBundle: {
       order: 'pre',
@@ -86,20 +120,37 @@ function keepApp(): Plugin {
         const hash = createHash('sha256')
         const files = walk(outDir)
           .map((file) => ({ file, path: '/' + relative(outDir, file).split(sep).join('/') }))
-          .filter(({ path }) => !['/index.html', '/sw.js'].includes(path) && !/\.(map|br|gz)$/.test(path))
+          .filter(({ path }) => !['/index.html', '/sw.js', '/murmur-shell.json'].includes(path) && !/\.(map|br|gz)$/.test(path))
+          .filter(({ path }) => !left.has(path.slice(1)))
           .sort((a, b) => a.path.localeCompare(b.path))
+        const manifestFiles: { path: string; sha256: string }[] = []
         for (const { file, path } of [...files, { file: join(outDir, 'index.html'), path: '/index.html' }]) {
-          hash.update(path).update(readFileSync(file))
+          const content = readFileSync(file)
+          hash.update(path).update(content)
+          manifestFiles.push({ path, sha256: createHash('sha256').update(content).digest('hex') })
         }
-        const shell = { version: hash.digest('hex').slice(0, 12), files: files.map((f) => f.path) }
+        const shellVersion = hash.digest('hex').slice(0, 12)
+        const shell = { version: shellVersion, files: files.map((f) => f.path) }
         writeFileSync(worker, source.replace(HOLE, `const SHELL = ${JSON.stringify(shell)}`))
+        writeFileSync(join(outDir, 'murmur-shell.json'), JSON.stringify({ version: shellVersion, files: manifestFiles }))
       },
     },
   }
 }
 
+/** Says which Murmur this build is, in a file beside the app: the server tells its own apps on a phone (server/app.ts, `pageHeaders`). */
+function sayVersion(): Plugin {
+  return {
+    name: 'murmur-version',
+    apply: 'build',
+    generateBundle() {
+      this.emitFile({ type: 'asset', fileName: 'version.json', source: JSON.stringify({ version }) })
+    },
+  }
+}
+
 export default defineConfig({
-  plugins: [react(), tailwindcss(), keepApp(), precompress()],
+  plugins: [react(), tailwindcss(), sayVersion(), keepApp(), precompress()],
   define: { __MURMUR_VERSION__: JSON.stringify(version) },
   resolve: {
     alias: [
@@ -112,6 +163,8 @@ export default defineConfig({
   },
   server: {
     host: true,
+    // The iPhone and Android apps (ios/, android/) are built by their own tools, which churn through files there; none of them is the page's.
+    watch: { ignored: ['**/ios/**', '**/android/**'] },
     proxy: {
       '/hermes': { target: server, ws: true },
       '/murmur': { target: server },
