@@ -12,7 +12,7 @@ fullnameOverride: ""
 image:
   registry: ghcr.io
   repository: getumbrel/murmur
-  # Defaults to the chart's appVersion.
+  # Defaults to the chart's appVersion, as released: v0.21.1.
   tag: ""
   digest: ""
   pullPolicy: IfNotPresent
@@ -26,6 +26,7 @@ auth:
 hermesAuth:
   username: murmur
   password: ""
+  # At least 16 characters.
   secret: ""
 
 # Use these keys from a Secret you manage instead of the chart's own:
@@ -74,8 +75,9 @@ hermes:
   image:
     registry: ghcr.io
     repository: getumbrel/hermes-agent-umbrel
-    tag: v0.23.6-1
-    digest: sha256:4e2966ccde0a7d764f753c47c48b7cea543b98e34ddf44a167fafc3e9efda9ee
+    # The digest decides what is pulled: for another tag, set its digest too, or "".
+    tag: v1.0.2-1
+    digest: sha256:d07bbc352fcd2e1d3909c36300087065c585100be8254cafbf91e107ba5d9f05
     pullPolicy: IfNotPresent
   extraEnv: []
   persistence:

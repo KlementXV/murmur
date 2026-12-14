@@ -20,10 +20,13 @@ spec:
         {{- include "murmur.selectorLabels" (dict "ctx" . "component" "hermes") | nindent 8 }}
       {{- if not .Values.existingSecret }}
       annotations:
-        checksum/secret: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
+        checksum/secret: {{ include "murmur.secretData" . | sha256sum }}
       {{- end }}
     spec:
       {{- include "murmur.imagePullSecrets" . | nindent 6 }}
+      # No cluster credentials, and no <SERVICE>_PORT variables that look like settings.
+      automountServiceAccountToken: false
+      enableServiceLinks: false
       # The image starts as root and drops to HERMES_UID itself.
       terminationGracePeriodSeconds: 60
       containers:

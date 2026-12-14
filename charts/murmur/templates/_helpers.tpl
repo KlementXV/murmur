@@ -27,7 +27,7 @@ app.kubernetes.io/instance: {{ .ctx.Release.Name }}
 app.kubernetes.io/component: {{ .component }}
 {{- end }}
 
-{{/* registry/repository:tag@digest; call with (dict "image" .Values.image "global" .Values.global "default" .Chart.AppVersion) */}}
+{{/* registry/repository:tag@digest; call with (dict "image" .Values.image "global" .Values.global "default" (printf "v%s" .Chart.AppVersion)) */}}
 {{- define "murmur.image" -}}
 {{- $registry := default .image.registry .global.imageRegistry -}}
 {{- $tag := default .default .image.tag -}}
@@ -49,19 +49,35 @@ imagePullSecrets:
 {{- end }}
 
 {{- define "murmur.hermesHost" -}}
-{{- printf "%s-hermes" (include "murmur.fullname" .) | trunc 63 | trimSuffix "-" }}
+{{- printf "%s-hermes" (include "murmur.fullname" . | trunc 56 | trimSuffix "-") }}
 {{- end }}
 
-{{/* The ingress hosts and allowedHosts, for MURMUR_ALLOWED_HOSTS. */}}
+{{/* The ingress hosts and allowedHosts, for MURMUR_ALLOWED_HOSTS, where *.example.com is written .example.com. */}}
 {{- define "murmur.allowedHosts" -}}
 {{- $hosts := list -}}
 {{- if .Values.ingress.enabled }}
-{{- range .Values.ingress.hosts }}{{ $hosts = append $hosts .host }}{{ end }}
+{{- range .Values.ingress.hosts }}{{ $hosts = append $hosts (.host | default "" | trimPrefix "*") }}{{ end }}
 {{- end }}
-{{- concat $hosts .Values.allowedHosts | uniq | join "," -}}
+{{- concat $hosts .Values.allowedHosts | compact | uniq | join "," -}}
 {{- end }}
 
 {{/* A secret value: the one given, else the one installed, else a new one. */}}
 {{- define "murmur.secretValue" -}}
 {{- if .given }}{{ .given | b64enc }}{{ else if hasKey .old .key }}{{ index .old .key }}{{ else }}{{ randAlphaNum 40 | b64enc }}{{ end -}}
+{{- end }}
+
+{{/*
+The chart's Secret data. Worked out once per render: the Secret and the pods'
+checksums must see the same generated values, or the next upgrade restarts both.
+*/}}
+{{- define "murmur.secretData" -}}
+{{- if not (hasKey .Values "_secretData") }}
+{{- $old := (lookup "v1" "Secret" .Release.Namespace (include "murmur.fullname" .)).data | default dict }}
+{{- $data := dict
+  "murmur-password" (include "murmur.secretValue" (dict "given" .Values.auth.password "old" $old "key" "murmur-password"))
+  "hermes-password" (include "murmur.secretValue" (dict "given" .Values.hermesAuth.password "old" $old "key" "hermes-password"))
+  "hermes-secret" (include "murmur.secretValue" (dict "given" .Values.hermesAuth.secret "old" $old "key" "hermes-secret")) }}
+{{- $_ := set .Values "_secretData" (toYaml $data) }}
+{{- end }}
+{{- .Values._secretData }}
 {{- end }}
